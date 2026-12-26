@@ -98,3 +98,18 @@ SELECT band, count(*) as cnt FROM main.zone_counts_2021_09_05 group by band orde
 
 # SELECT count(*) FROM main.report_2021_09_05;
 
+
+
+-- main.ft8_stationinfo_2024 definition
+
+CREATE TABLE `ft8_stationinfo` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `callsign` varchar(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `dxcc_id` int NOT NULL,
+  `grid` varchar(10) NOT NULL,
+  `lastseen` date DEFAULT NULL,
+  `ituZone` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `ft8_stationinfo_callsign_IDX` (`callsign`) USING BTREE
+) ENGINE=InnoDB AUTO_INCREMENT=79308700 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+

@@ -5,6 +5,8 @@ import os
 import time
 from datetime import timedelta
 
+FT__STATIONINFO_TABLENAME = "main.ft8_stationinfo_2026"
+
 BATCH_SIZE = 5000   # rows per read chunk and per write commit
 
 dir_path = os.path.dirname(os.path.realpath(__file__))
@@ -91,39 +93,72 @@ class Stats:
 # Zone resolution
 # ---------------------------------------------------------------------------
 
+# grid square -> (zone, used_fallback). The same locators repeat across
+# millions of stations, so memoising collapses the per-row DLL calls down
+# to one call per distinct grid.
+_zone_cache: dict[str, tuple[int, bool]] = {}
+
+
 def resolve_zone(grid: str) -> tuple[int, bool]:
     """
     Resolve a Maidenhead grid square to an ITU zone number.
 
     Tries the full grid first, then falls back to the 4-character prefix
     (some older locators stored in the DB are already 4-char, others may
-    have a corrupt 5th/6th character).
+    have a corrupt 5th/6th character). Results are cached per grid string.
 
     Returns:
         (zone, used_fallback)
         zone > 0  — valid ITU zone
         zone == -1 — could not resolve; mark as invalid in DB
     """
+    cached = _zone_cache.get(grid)
+    if cached is not None:
+        return cached
+
     zone = chart_gen.SquareToItuZone(grid)
     if zone > 0:
-        return zone, False
+        result = (zone, False)
+    elif len(grid) > 4 and (zone := chart_gen.SquareToItuZone(grid[:4])) > 0:
+        result = (zone, True)
+    else:
+        result = (-1, False)
 
-    if len(grid) > 4:
-        zone = chart_gen.SquareToItuZone(grid[:4])
-        if zone > 0:
-            return zone, True
-
-    return -1, False
+    _zone_cache[grid] = result
+    return result
 
 
 # ---------------------------------------------------------------------------
 # DB helpers
 # ---------------------------------------------------------------------------
 
+def ensure_stationinfo_table(cursor):
+    """
+    Create the station-info table if it is not present yet.
+
+    Uses the production schema verbatim: auto-increment surrogate key,
+    the callsign / DXCC / grid triple, a lastseen date and the ituZone
+    column this script populates. Safe to call on every run — the
+    IF NOT EXISTS guard makes it a no-op once the table exists.
+    """
+    cursor.execute(f"""
+        CREATE TABLE IF NOT EXISTS {FT__STATIONINFO_TABLENAME} (
+            `id`       int NOT NULL AUTO_INCREMENT,
+            `callsign` varchar(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+            `dxcc_id`  int NOT NULL,
+            `grid`     varchar(10) NOT NULL,
+            `lastseen` date DEFAULT NULL,
+            `ituZone`  int DEFAULT NULL,
+            PRIMARY KEY (`id`),
+            KEY `ft8_stationinfo_callsign_IDX` (`callsign`) USING BTREE
+        ) ENGINE=InnoDB AUTO_INCREMENT=95670559 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    """)
+
+
 def get_pending_count(connection) -> int:
     cursor = connection.cursor()
     cursor.execute(
-        "SELECT COUNT(*) FROM main.ft8_stationinfo WHERE ituZone = 0 AND grid != ''"
+        "SELECT COUNT(*) FROM %s WHERE ituZone = 0 AND grid != ''" % FT__STATIONINFO_TABLENAME
     )
     count = cursor.fetchone()[0]
     cursor.close()
@@ -139,34 +174,28 @@ def ensure_temp_table(write_cursor):
     """)
 
 
-def flush_batch(write_cursor, write_conn, updates: list, failures: list):
+def flush_batch(write_cursor, write_conn, updates: list):
     """
     Persist one batch of resolved zones to the database and commit.
 
-    updates  — list of (id, zone) for successfully resolved stations
-    failures — list of station ids that could not be resolved (zone → -1)
+    updates — list of (id, zone) for every processed station. zone > 0 is
+    a valid ITU zone; zone == -1 marks a station whose grid could not be
+    resolved so it is skipped on future runs. Both go through the same
+    temp-table join, so the whole batch is a single UPDATE.
     """
-    if not updates and not failures:
+    if not updates:
         return
 
-    if updates:
-        write_cursor.execute("DELETE FROM _zone_updates")
-        write_cursor.executemany(
-            "INSERT INTO _zone_updates (id, ituZone) VALUES (%s, %s)",
-            updates
-        )
-        write_cursor.execute("""
-            UPDATE main.ft8_stationinfo AS s
-            JOIN _zone_updates AS u ON s.id = u.id
-            SET s.ituZone = u.ituZone
-        """)
-
-    if failures:
-        # Mark as -1 so they are skipped on future runs
-        write_cursor.executemany(
-            "UPDATE main.ft8_stationinfo SET ituZone = -1 WHERE id = %s",
-            [(fid,) for fid in failures]
-        )
+    write_cursor.execute("DELETE FROM _zone_updates")
+    write_cursor.executemany(
+        "INSERT INTO _zone_updates (id, ituZone) VALUES (%s, %s)",
+        updates
+    )
+    write_cursor.execute(f"""
+        UPDATE {FT__STATIONINFO_TABLENAME} AS s
+        JOIN _zone_updates AS u ON s.id = u.id
+        SET s.ituZone = u.ituZone
+    """)
 
     write_conn.commit()
 
@@ -185,6 +214,11 @@ def main():
         write_conn = mysql.connector.connect(**db_cfg)
         print(f"Connected to MySQL {read_conn.get_server_info()}")
 
+        setup_cursor = write_conn.cursor()
+        ensure_stationinfo_table(setup_cursor)
+        write_conn.commit()
+        setup_cursor.close()
+
         total = get_pending_count(read_conn)
         if total == 0:
             print("Nothing to do — all stations already have ITU zones assigned.")
@@ -196,14 +230,13 @@ def main():
         # Unbuffered cursor streams rows from server without loading all into RAM
         read_cursor = read_conn.cursor(buffered=False)
         read_cursor.execute(
-            "SELECT id, callsign, grid FROM main.ft8_stationinfo WHERE ituZone = 0 AND grid != ''"
+            f"SELECT id, callsign, grid FROM {FT__STATIONINFO_TABLENAME} WHERE ituZone = 0 AND grid != ''"
         )
 
         write_cursor = write_conn.cursor()
         ensure_temp_table(write_cursor)
 
-        updates:  list[tuple[int, int]] = []
-        failures: list[int]             = []
+        updates: list[tuple[int, int]] = []
 
         while True:
             rows = read_cursor.fetchmany(BATCH_SIZE)
@@ -213,15 +246,10 @@ def main():
             for station_id, callsign, grid in rows:
                 zone, used_fallback = resolve_zone(grid)
                 stats.record(zone, used_fallback)
+                updates.append((station_id, zone))   # zone is > 0 or -1
 
-                if zone > 0:
-                    updates.append((station_id, zone))
-                else:
-                    failures.append(station_id)
-
-            flush_batch(write_cursor, write_conn, updates, failures)
+            flush_batch(write_cursor, write_conn, updates)
             updates.clear()
-            failures.clear()
             stats.print_progress(force=True)
 
         stats.print_summary()
