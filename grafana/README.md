@@ -9,23 +9,45 @@ Eight boards: four about *what the bands did*, four about *why*.
 
 ## Build / rebuild
 
+One entry point, `update.py`, picks the right scripts in the right order:
+
 ```
-# 1. rollups - run after importing new monthly spot data
-py grafana/build_rollups.py                 # all stages, ~6 min
-py grafana/build_rollups.py --only derived  # after a space-weather import only, ~1 min
-py grafana/build_rollups.py --check         # row counts
+py grafana/update.py            # after importing spot dumps - the usual case
+py grafana/update.py wx         # after a KAextractor run - rollups only
+py grafana/update.py panels     # after editing build_dashboards.py
+py grafana/update.py check      # just verify, change nothing
+py grafana/update.py --list     # show what each mode runs
+py grafana/update.py --no-check # skip the verification step
+```
+
+It stops at the first failure — a broken rollup makes the dashboard build
+meaningless, and a broken dashboard build makes the panel check misleading.
+Paths resolve from the script's own location, so the working directory does not
+matter.
+
+Everything is re-runnable: rollups are dropped and rebuilt, dashboards are
+matched by uid and overwritten.
+
+The three scripts underneath, if you want one on its own:
+
+```
+py grafana/build_rollups.py                    # all stages, ~6 min
+py grafana/build_rollups.py --only derived     # space weather only, ~1 min
+py grafana/build_rollups.py --check            # row counts
 py grafana/build_rollups.py --dump-sql x.sql   # print the SQL, run nothing
 
-# 2. dashboards
-py grafana/build_dashboards.py
+py grafana/build_dashboards.py                 # ~5 s
 
-# 3. check every panel query actually runs (there is no image renderer)
-py grafana/check_panels.py          # 114 queries; non-zero exit if any fails
-py grafana/check_panels.py ft8-conditions -v
+py grafana/check_panels.py                     # 114 queries, ~1 min
+py grafana/check_panels.py ft8-conditions -v   # one board, with sample rows
 ```
 
-Both builders are re-runnable: rollups are dropped and rebuilt, dashboards are
-matched by uid and overwritten.
+**New spot data needs both builders.** The rollups are a snapshot, and the day
+columns in the "band × day" grids, the month pickers and the default time range
+are baked into the dashboard JSON when it is built — so a new month does not
+appear until `build_dashboards.py` runs again. New *space weather* needs only
+`wx`: `space_wx_ext` is a table and goes stale, but the three join views on top
+of it are live and no dashboard JSON changes.
 
 **A new month needs no edit anywhere.** `build_rollups.py` discovers the
 `spots_sum_grid_ll_YYYY_MM` tables from `system.tables`, works out which days
@@ -192,4 +214,10 @@ than as settled climatology.
 - The real-band list lives in `BANDS` in both builders — keep them in sync.
 - No `grafana-image-renderer` is installed. `check_panels.py` substitutes the
   macros and template variables the datasource would and runs all 114 panel
-  queries; the layouts were additionally eyeballed through Playwright.
+  queries, eight at a time, the way Grafana loads a board; the layouts were
+  additionally eyeballed through Playwright. It also prints the panels slower
+  than 3 s, which are the ones that make a board feel stuck when it opens.
+  Currently six panels on `ft8-band` take 5-10 s because they merge TDigest
+  states straight off `spots_hourly`; most of them could read the 10 k-row
+  `spots_day_hour`, which already carries `median_km` and `median_snr` as plain
+  columns.

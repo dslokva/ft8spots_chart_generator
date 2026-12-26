@@ -15,9 +15,11 @@ after `build_dashboards.py`. An *empty* result is reported but not fatal: some
 panels are legitimately empty until more months are loaded.
 """
 import base64
+import concurrent.futures as cf
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -25,6 +27,13 @@ GRAFANA = "http://localhost:3000"
 GRAF_USER, GRAF_PWD = "admin", "1q2w3e$R"
 CH_URL = "http://localhost:8123/"
 CH_USER, CH_PWD = "default", "1q2w3e$R"
+
+# Panels within a dashboard are checked concurrently - independent read-only
+# queries, which is also how Grafana itself loads a board.
+WORKERS = 8
+# A panel slower than this is worth knowing about: it is what makes a board
+# feel stuck when someone opens it.
+SLOW_SECONDS = 3.0
 
 # What the template variables resolve to while checking. These mirror the
 # defaults set in build_dashboards.py; the point is to exercise the SQL, so one
@@ -102,6 +111,7 @@ def main():
                     if d.get("type") == "dash-db" and d["uid"].startswith("ft8-")]
 
     n_ok = n_empty = n_err = 0
+    slow = []
     for uid in uids:
         dash = graf(f"/api/dashboards/uid/{uid}")["dashboard"]
         t = dash.get("time", {})
@@ -111,31 +121,50 @@ def main():
             # Relative range: the space-weather board uses now-5y. Resolve it
             # wide enough that nothing is filtered out by accident.
             t_from, t_to = "1994-01-01 00:00:00", "2100-01-01 00:00:00"
-        print(f"\n=== {uid}  [{t_from} .. {t_to}] ===")
+        print(f"\n=== {uid}  [{t_from} .. {t_to}] ===", flush=True)
 
-        for p in panels_of(dash):
-            for tgt in p.get("targets", []):
-                raw = tgt.get("rawSql")
-                if not raw:
-                    continue
-                sql = resolve(raw, t_from, t_to)
-                good, out = ch(sql + "\nFORMAT TSVWithNames")
-                title = (p.get("title") or p.get("type"))[:62]
-                if not good:
-                    n_err += 1
-                    msg = out.strip().split("\n")[0][:150]
-                    print(f"  FAIL  {title}\n          {msg}")
-                    print("        " + " ".join(sql.split())[:220])
+        jobs = [((p.get("title") or p.get("type"))[:62], resolve(raw, t_from, t_to))
+                for p in panels_of(dash)
+                for tgt in p.get("targets", [])
+                for raw in [tgt.get("rawSql")] if raw]
+
+        # Grafana fires a dashboard's panels concurrently too, so this is both
+        # much faster than one at a time and closer to what the server actually
+        # sees when someone opens the board.
+        def timed(job):
+            title, sql = job
+            t0 = time.monotonic()
+            good, out = ch(sql + "\nFORMAT TSVWithNames")
+            return title, sql, good, out, time.monotonic() - t0
+
+        with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            done = list(pool.map(timed, jobs))   # map keeps the authored order
+
+        for title, sql, good, out, dt in done:
+            mark = f"{dt:5.1f}s"
+            if dt >= SLOW_SECONDS:
+                slow.append((dt, uid, title))
+            if not good:
+                n_err += 1
+                msg = out.strip().split("\n")[0][:150]
+                print(f"  FAIL  {mark}  {title}\n          {msg}")
+                print("        " + " ".join(sql.split())[:220])
+            else:
+                rows = [r for r in out.split("\n") if r][1:]
+                if rows:
+                    n_ok += 1
+                    print(f"  ok    {mark}  {title}  ({len(rows)} rows)")
+                    if verbose:
+                        print(f"          {rows[0][:200]}")
                 else:
-                    rows = [r for r in out.split("\n") if r][1:]
-                    if rows:
-                        n_ok += 1
-                        print(f"  ok    {title}  ({len(rows)} rows)")
-                        if verbose:
-                            print(f"          {rows[0][:200]}")
-                    else:
-                        n_empty += 1
-                        print(f"  EMPTY {title}")
+                    n_empty += 1
+                    print(f"  EMPTY {mark}  {title}")
+
+    if slow:
+        print(f"\nslowest panels (>= {SLOW_SECONDS}s) - these are what make a board "
+              f"feel stuck when it opens:")
+        for dt, uid, title in sorted(slow, reverse=True)[:10]:
+            print(f"  {dt:6.1f}s  {uid:<16} {title}")
 
     print(f"\n{n_ok} ok, {n_empty} empty, {n_err} failed")
     return 1 if n_err else 0
