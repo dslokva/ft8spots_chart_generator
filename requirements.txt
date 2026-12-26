@@ -1,0 +1,6 @@
+clickhouse-driver==0.2.9
+indexed_bzip2==1.7.0
+maidenhead==1.7.0
+mysql-connector-python==9.0.0
+numpy==2.3.1
+pandas==2.3.0

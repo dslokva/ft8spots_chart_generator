@@ -470,23 +470,17 @@ def _upload_existing_csv(csv_path, table_name, reportSuffix):
     return total_rows
 
 
+# Measured and rejected: sharing one parse pool across all files, to avoid
+# re-shipping the 32.5 MB of zone tables to 8 workers per dump (~1.2 s of
+# unpickling each). It gains nothing — ProcessPoolExecutor spawns workers
+# lazily on the first submit, so that cost already overlaps decompression
+# instead of stalling in front of it. Best-of-two over two real dumps was 91.3 s
+# shared vs 93.3 s per-file, inside a 62% run-to-run spread, and the redundant
+# unpickling is ~0.5% of the run's total CPU. A per-file pool also keeps a
+# BrokenProcessPool from taking the rest of the run down with it.
 @benchmark
-def make_parse_pool(zone_tables):
-    """
-    Start the parse pool.
-
-    Worth hoisting out of the per-file work: `initargs` ships the 32.5 MB of
-    zone tables to every worker, which costs about 13.7 s for 8 workers on this
-    box (~1.2 s of unpickling each, plus spawn). Creating the pool per file paid
-    that 17 times for 17 dumps; created once per run it is paid once.
-    """
-    return ProcessPoolExecutor(max_workers=PARSE_WORKERS,
-                               initializer=_init_parse_worker,
-                               initargs=zone_tables)
-
-
 def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
-                             file_name=None, pool=None):
+                             file_name=None):
     """
     bz2 dump → ClickHouse in a single pass.
 
@@ -503,9 +497,6 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
     file_name defaults to the conventional report-<suffix>.sql.bz2, but is
     passed explicitly for dumps whose name does not follow it.
 
-    pool is the shared parse pool; one is started and torn down locally when
-    the caller does not supply it, so a single file can still be imported on
-    its own.
     """
     if not clickhouseClient:
         raise RuntimeError("No valid Clickhouse client")
@@ -541,12 +532,9 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
                                    args=(write_q, csv_path, errors), daemon=True)
         writer.start()
 
-    progress   = Progress(f"[{reportSuffix}] rows")
-    malformed  = 0
+    progress  = Progress(f"[{reportSuffix}] rows")
+    malformed = 0
     pending: list = []
-    owns_pool  = pool is None
-    if owns_pool:
-        pool = make_parse_pool(zone_tables)
 
     def drain(fut):
         nonlocal malformed
@@ -559,27 +547,30 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
                 write_q.put(csv_bytes)
 
     try:
-        buf = b''
-        with ibz2.open(bz2_path, parallelization=DECOMP_THREADS) as fin:
-            while True:
-                block = fin.read(READ_CHUNK)
-                if not block:
-                    break
-                buf += block
-                nl = buf.rfind(b'\n')
-                if nl < 0:
-                    continue
-                chunk, buf = buf[:nl + 1], buf[nl + 1:]
-                pending.append(pool.submit(_parse_chunk, chunk))
+        with ProcessPoolExecutor(max_workers=PARSE_WORKERS,
+                                 initializer=_init_parse_worker,
+                                 initargs=zone_tables) as pool:
+            buf = b''
+            with ibz2.open(bz2_path, parallelization=DECOMP_THREADS) as fin:
+                while True:
+                    block = fin.read(READ_CHUNK)
+                    if not block:
+                        break
+                    buf += block
+                    nl = buf.rfind(b'\n')
+                    if nl < 0:
+                        continue
+                    chunk, buf = buf[:nl + 1], buf[nl + 1:]
+                    pending.append(pool.submit(_parse_chunk, chunk))
 
-                # Keep at most 2 chunks in flight per worker so the
-                # decompressor cannot run ahead and exhaust memory.
-                while len(pending) >= PARSE_WORKERS * 2:
-                    drain(pending.pop(0))
-                    progress.tick()
+                    # Keep at most 2 chunks in flight per worker so the
+                    # decompressor cannot run ahead and exhaust memory.
+                    while len(pending) >= PARSE_WORKERS * 2:
+                        drain(pending.pop(0))
+                        progress.tick()
 
-        for fut in pending:
-            drain(fut)
+            for fut in pending:
+                drain(fut)
     finally:
         for _ in uploaders:
             upload_q.put(None)
@@ -588,8 +579,6 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
         if writer is not None:
             write_q.put(None)
             writer.join()
-        if owns_pool:
-            pool.shutdown()
 
     progress.finish()
     if malformed:
@@ -954,39 +943,28 @@ def processReportFiles(zone_tables, retry_failed=False, dry_run=False, only=None
         print(f"\n=== Importing {len(todo)} file(s), {PARSE_WORKERS} parse "
               f"workers / {UPLOAD_THREADS} upload threads ===")
 
-        # Started once for the whole run rather than per file: see
-        # make_parse_pool() for why that matters.
-        pool_t0 = time.monotonic()
-        pool = make_parse_pool(zone_tables)
-        print(f"Parse pool ready in {time.monotonic() - pool_t0:.1f}s "
-              f"(shared by all {len(todo)} file(s))")
-
         ok = failed = 0
-        try:
-            for f in todo:
-                table_name = spots_table_name(f['suffix'])
-                mark_started(mysqlConn, f, table_name)
-                started = time.monotonic()
-                try:
-                    rows, malformed = process_report_dump_file(
-                        f['suffix'], zone_tables, client, file_name=f['name'],
-                        pool=pool)
-                    mark_finished(mysqlConn, f, rows, malformed,
-                                  time.monotonic() - started)
-                    ok += 1
-                    print(f"[{f['suffix']}] done — {rows:,} rows -> {table_name}")
-                except KeyboardInterrupt:
-                    mark_failed(mysqlConn, f, 'interrupted by user',
-                                time.monotonic() - started)
-                    print(f"\n[{f['suffix']}] INTERRUPTED — marked failed in "
-                          f"{TRACKING_TABLE}")
-                    raise
-                except Exception as exc:
-                    mark_failed(mysqlConn, f, exc, time.monotonic() - started)
-                    failed += 1
-                    print(f"[{f['suffix']}] FAILED: {exc}")
-        finally:
-            pool.shutdown()
+        for f in todo:
+            table_name = spots_table_name(f['suffix'])
+            mark_started(mysqlConn, f, table_name)
+            started = time.monotonic()
+            try:
+                rows, malformed = process_report_dump_file(
+                    f['suffix'], zone_tables, client, file_name=f['name'])
+                mark_finished(mysqlConn, f, rows, malformed,
+                              time.monotonic() - started)
+                ok += 1
+                print(f"[{f['suffix']}] done — {rows:,} rows -> {table_name}")
+            except KeyboardInterrupt:
+                mark_failed(mysqlConn, f, 'interrupted by user',
+                            time.monotonic() - started)
+                print(f"\n[{f['suffix']}] INTERRUPTED — marked failed in "
+                      f"{TRACKING_TABLE}")
+                raise
+            except Exception as exc:
+                mark_failed(mysqlConn, f, exc, time.monotonic() - started)
+                failed += 1
+                print(f"[{f['suffix']}] FAILED: {exc}")
 
         print(f"\n=== {ok} imported, {failed} failed ===")
         if failed:

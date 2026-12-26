@@ -36,6 +36,12 @@ Distance quantiles use `quantilesTDigestWeighted` state columns (weight = spot
 count); query them with `…Merge` / `…MergeIf`. Times are stored in **UTC**; the
 `$tz` textbox variable (integer hours) rotates every hour axis to local time.
 
+Geomagnetic conditions (K/A indices, 1994 → today) live alongside in
+`geomag_daily_latest` and `geomag_k_3h_latest`, loaded by
+`PythonFiles/KAextractor.py` — see
+[`PythonFiles/Geo-Mag-Data/README.md`](../PythonFiles/Geo-Mag-Data/README.md)
+for the schema and example queries. No dashboard uses them yet.
+
 ## Dashboards
 
 ### `ft8-openings` — Band Openings  *(start here)*
