@@ -1,8 +1,10 @@
 import os
+import re
 import sys
 import time
 import queue
 import base64
+import argparse
 import threading
 import http.client
 import urllib.parse
@@ -20,16 +22,33 @@ from clickhouse_driver import Client
 # Configuration
 # ---------------------------------------------------------------------------
 
-DUMP_DIR     = "D:/PSKReporterLocal"
-CH_HOST      = "127.0.0.1"
-CH_PORT_TCP  = 9000
-CH_PORT_HTTP = 8123
-CH_USER      = "default"
-CH_PASSWORD  = "1q2w3e$R"
-CH_DB        = "default"
+DUMP_DIR      = "E:/PSKReporterLocal"
+DEST_DUMP_DIR = "D:/PSKReporterLocal"
+CH_HOST       = "127.0.0.1"
+CH_PORT_TCP   = 9000
+CH_PORT_HTTP  = 8123
+CH_USER       = "default"
+CH_PASSWORD   = "1q2w3e$R"
+CH_DB         = "default"
 
 MYSQL_CFG     = dict(host='localhost', database='main', user='root', password='1q2w3e$R')
 STATION_TABLE = "main.ft8_stationinfo_2026"
+
+# Which dumps have already been imported is tracked here rather than in a
+# hand-maintained list in the source. Keyed by file name.
+TRACKING_TABLE = "main.ft8_report_imports"
+ARCHIVE_DIR    = f"{DUMP_DIR}/archive"
+
+# Dumps whose name does not fit report-YYYY-MM-DD[-N].sql.bz2 but should still
+# be imported. The name must contain a YYYY-MM-DD somewhere, because the target
+# spots table is derived from that month. Listing a file here is equivalent to
+# naming it in --only, except that it applies to every run.
+EXTRA_REPORT_FILES = [
+    # e.g. "report-2026-09-01-final.sql.bz2". Multi-part dumps such as
+    # report-2026-08-20-1.sql.bz2 do NOT belong here — the mask's optional -N
+    # part already accepts those, and relying on it means a later -2 or -3 is
+    # picked up without editing this list.
+]
 
 # Tuning. Defaults measured on this 16-core box against report-2026-08-06.sql.bz2:
 # 8 parse workers / 6 upload threads gave the best wall time; going wider spends
@@ -422,7 +441,7 @@ def _csv_writer_worker(write_q: queue.Queue, path: str, errors: list):
 
 
 def _upload_existing_csv(csv_path, table_name, reportSuffix):
-    """Re-upload a CSV checkpoint produced by an earlier run."""
+    """Re-upload a CSV checkpoint produced by an earlier run. Returns row count."""
     print(f"[{reportSuffix}] CSV checkpoint found, uploading directly.")
     total_rows = count_csv_rows(csv_path)
     print(f"[{reportSuffix}] Uploading {total_rows:,} rows → ClickHouse")
@@ -448,10 +467,26 @@ def _upload_existing_csv(csv_path, table_name, reportSuffix):
     finally:
         ch.close()
     progress.finish()
+    return total_rows
 
 
 @benchmark
-def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient):
+def make_parse_pool(zone_tables):
+    """
+    Start the parse pool.
+
+    Worth hoisting out of the per-file work: `initargs` ships the 32.5 MB of
+    zone tables to every worker, which costs about 13.7 s for 8 workers on this
+    box (~1.2 s of unpickling each, plus spawn). Creating the pool per file paid
+    that 17 times for 17 dumps; created once per run it is paid once.
+    """
+    return ProcessPoolExecutor(max_workers=PARSE_WORKERS,
+                               initializer=_init_parse_worker,
+                               initargs=zone_tables)
+
+
+def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
+                             file_name=None, pool=None):
     """
     bz2 dump → ClickHouse in a single pass.
 
@@ -461,20 +496,28 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient):
 
     All three stages run concurrently, so wall time is roughly the slowest
     single stage rather than the sum of the three.
+
+    Returns (rows_uploaded, malformed_records) so the caller can record them
+    in the tracking table.
+
+    file_name defaults to the conventional report-<suffix>.sql.bz2, but is
+    passed explicitly for dumps whose name does not follow it.
+
+    pool is the shared parse pool; one is started and torn down locally when
+    the caller does not supply it, so a single file can still be imported on
+    its own.
     """
     if not clickhouseClient:
-        print("No valid Clickhouse client")
-        return
+        raise RuntimeError("No valid Clickhouse client")
 
-    bz2_path   = f"{DUMP_DIR}/report-{reportSuffix}.sql.bz2"
-    csv_path   = f"{DUMP_DIR}/spots-sum-grid-ll-{reportSuffix}.csv"
+    bz2_path   = f"{DUMP_DIR}/{file_name or f'report-{reportSuffix}.sql.bz2'}"
+    csv_path   = f"{DEST_DUMP_DIR}/spots-sum-grid-ll-{reportSuffix}.csv"
     table_name = spots_table_name(reportSuffix)
 
     create_spots_table(table_name, clickhouseClient)
 
     if os.path.isfile(csv_path):
-        _upload_existing_csv(csv_path, table_name, reportSuffix)
-        return
+        return _upload_existing_csv(csv_path, table_name, reportSuffix), 0
 
     if not os.path.isfile(bz2_path):
         raise FileNotFoundError(bz2_path)
@@ -498,9 +541,12 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient):
                                    args=(write_q, csv_path, errors), daemon=True)
         writer.start()
 
-    progress  = Progress(f"[{reportSuffix}] rows")
-    malformed = 0
+    progress   = Progress(f"[{reportSuffix}] rows")
+    malformed  = 0
     pending: list = []
+    owns_pool  = pool is None
+    if owns_pool:
+        pool = make_parse_pool(zone_tables)
 
     def drain(fut):
         nonlocal malformed
@@ -513,30 +559,27 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient):
                 write_q.put(csv_bytes)
 
     try:
-        with ProcessPoolExecutor(max_workers=PARSE_WORKERS,
-                                 initializer=_init_parse_worker,
-                                 initargs=zone_tables) as pool:
-            buf = b''
-            with ibz2.open(bz2_path, parallelization=DECOMP_THREADS) as fin:
-                while True:
-                    block = fin.read(READ_CHUNK)
-                    if not block:
-                        break
-                    buf += block
-                    nl = buf.rfind(b'\n')
-                    if nl < 0:
-                        continue
-                    chunk, buf = buf[:nl + 1], buf[nl + 1:]
-                    pending.append(pool.submit(_parse_chunk, chunk))
+        buf = b''
+        with ibz2.open(bz2_path, parallelization=DECOMP_THREADS) as fin:
+            while True:
+                block = fin.read(READ_CHUNK)
+                if not block:
+                    break
+                buf += block
+                nl = buf.rfind(b'\n')
+                if nl < 0:
+                    continue
+                chunk, buf = buf[:nl + 1], buf[nl + 1:]
+                pending.append(pool.submit(_parse_chunk, chunk))
 
-                    # Keep at most 2 chunks in flight per worker so the
-                    # decompressor cannot run ahead and exhaust memory.
-                    while len(pending) >= PARSE_WORKERS * 2:
-                        drain(pending.pop(0))
-                        progress.tick()
+                # Keep at most 2 chunks in flight per worker so the
+                # decompressor cannot run ahead and exhaust memory.
+                while len(pending) >= PARSE_WORKERS * 2:
+                    drain(pending.pop(0))
+                    progress.tick()
 
-            for fut in pending:
-                drain(fut)
+        for fut in pending:
+            drain(fut)
     finally:
         for _ in uploaders:
             upload_q.put(None)
@@ -545,74 +588,454 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient):
         if writer is not None:
             write_q.put(None)
             writer.join()
+        if owns_pool:
+            pool.shutdown()
 
     progress.finish()
     if malformed:
         print(f"[{reportSuffix}] WARNING: skipped {malformed:,} malformed record(s)")
     if errors:
         raise errors[0]
+    return progress.count, malformed
 
 
-# @benchmark
-# def aggregate_15min_data(reportSuffix, clickhouseClient):
-#     minDT, maxDT = determineUTCminMax(reportSuffix, clickhouseClient)
+# ---------------------------------------------------------------------------
+# Dump discovery and import tracking
+# ---------------------------------------------------------------------------
 #
-#     fetchDateStep1 = minDT.replace(hour=minDT.time().hour, minute=0, second=0, microsecond=0)
-#     fetchDateStep2 = fetchDateStep1 + timedelta(minutes=15)
-#
-#     # make suitable array for min/max dates in selected range from DB
-#     counts = []
-#     while fetchDateStep2 <= maxDT:
-#         counts.append([fetchDateStep1.strftime('%Y-%m-%d'),
-#                        fetchDateStep1.timestamp(), fetchDateStep2.timestamp()])
-#         fetchDateStep1 = fetchDateStep2
-#         fetchDateStep2 = fetchDateStep1 + timedelta(minutes=15)
-#
-#     counts.append([fetchDateStep1.strftime('%Y-%m-%d'),
-#                    fetchDateStep1.timestamp(), maxDT.timestamp()])
-#
-#     list_bands = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m']
+# Which files to process used to be a hand-maintained list of date suffixes in
+# this file, which drifted from what is actually on disk (it carried several
+# 2024-xx-xx entries for files that are really 2026-xx-xx). Instead DUMP_DIR is
+# scanned and every file is checked against a tracking table, so a dump is
+# imported exactly once and new arrivals are picked up on their own.
+
+# report-2026-08-20.sql.bz2 and report-2026-08-20-1.sql.bz2 are both real: when
+# a day is dumped in more than one piece the parts get a -N suffix. The suffix
+# stays part of the identity (so each part is tracked and CSV-named separately)
+# while spots_table_name() only looks at the leading YYYY-MM, so every part of a
+# month still lands in the same spots table.
+REPORT_FILE_RE = re.compile(r"^report-(\d{4}-\d{2}-\d{2}(?:-\d+)?)\.sql\.bz2$")
+
+# Any date inside a file name, for the EXTRA_REPORT_FILES escape hatch.
+ANY_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+TRACKING_DDL = f"""
+CREATE TABLE IF NOT EXISTS {TRACKING_TABLE} (
+    `file_name`     varchar(128) NOT NULL,
+    `report_date`   date         NOT NULL,
+    `file_size`     bigint       NOT NULL,
+    `file_mtime`    datetime     NOT NULL,
+    `target_table`  varchar(64)  DEFAULT NULL,
+    `status`        varchar(16)  NOT NULL,
+    `rows_imported` bigint       DEFAULT NULL,
+    `malformed`     bigint       DEFAULT NULL,
+    `started_at`    datetime     DEFAULT NULL,
+    `finished_at`   datetime     DEFAULT NULL,
+    `duration_sec`  int          DEFAULT NULL,
+    `error`         text,
+    PRIMARY KEY (`file_name`),
+    KEY `ft8_report_imports_status_IDX` (`status`, `report_date`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+"""
 
 
-def processReportFiles(zone_tables):
-    # reportSuffix = ["2023-01-01", "2023-01-04", "2023-01-06", "2023-01-08", "2023-01-11"]
-    # reportSuffix = ["2023-02-02", "2023-02-04", "2023-02-07", "2023-02-08", "2023-02-10"]
-    # reportSuffix = ["2024-07-02", "2024-07-03"]
-    # reportSuffix = ["2024-08-13"]
-    reportSuffix = ["2026-08-01"]
+def ensure_tracking_table(conn):
+    cur = conn.cursor()
+    cur.execute(TRACKING_DDL)
+    cur.close()
 
-    # One file at a time: a single file already keeps every core busy
-    # (PARSE_WORKERS processes plus the decompressor's own threads), so running
-    # files concurrently only adds memory pressure and ClickHouse merge load.
-    client = connectToClickHouseDB()
-    if not client:
+
+def describe_report_file(name: str, forced: bool = False):
+    """
+    Work out how one file name should be imported, or why it cannot be.
+
+    Returns (file_dict, None) when the name is usable, else (None, reason).
+    `forced` accepts a name that does not fit the mask — used for
+    EXTRA_REPORT_FILES and for names given to --only — as long as a date can
+    still be found in it, since the target spots table comes from that month.
+    """
+    m = REPORT_FILE_RE.match(name)
+    if m is not None:
+        suffix = m.group(1)
+    elif forced:
+        found = ANY_DATE_RE.search(name)
+        if found is None:
+            return None, ("no YYYY-MM-DD in the name, so the target spots "
+                          "table cannot be determined")
+        # Everything from the date up to the extension keeps the parts distinct.
+        suffix = name[found.start():].removesuffix('.sql.bz2')
+    else:
+        return None, "name does not match report-YYYY-MM-DD[-N].sql.bz2"
+
+    try:
+        day = datetime.strptime(suffix[:10], '%Y-%m-%d').date()
+    except ValueError:              # e.g. report-2026-13-45.sql.bz2
+        return None, f"{suffix[:10]} is not a real date"
+
+    path = os.path.join(DUMP_DIR, name)
+    if not os.path.isfile(path):
+        return None, "no such file in DUMP_DIR"
+
+    st = os.stat(path)
+    return dict(name=name, suffix=suffix, date=day, size=st.st_size,
+                mtime=datetime.fromtimestamp(st.st_mtime).replace(microsecond=0),
+                # only an exception if the mask itself rejected the name
+                forced=m is None), None
+
+
+def discover_report_files():
+    """
+    Every importable dump in DUMP_DIR, oldest first.
+
+    Accepts report-YYYY-MM-DD[-N].sql.bz2 plus anything named in
+    EXTRA_REPORT_FILES. Returns (matched, unmatched); `unmatched` holds
+    (name, reason) pairs so odd files get reported rather than silently ignored.
+    """
+    extra = {n.lower() for n in EXTRA_REPORT_FILES}
+    matched, unmatched = [], []
+
+    for name in os.listdir(DUMP_DIR):
+        if not name.endswith('.sql.bz2'):
+            continue
+        is_extra = name.lower() in extra
+        if not (name.startswith('report-') or is_extra):
+            continue
+
+        f, reason = describe_report_file(name, forced=is_extra)
+        if f is None:
+            unmatched.append((name, reason))
+        else:
+            matched.append(f)
+
+    # A listed exception that is not on disk is a config typo worth surfacing.
+    present = {f['name'].lower() for f in matched}
+    for name in EXTRA_REPORT_FILES:
+        if name.lower() not in present:
+            unmatched.append((name, "listed in EXTRA_REPORT_FILES but not "
+                                    "found in DUMP_DIR"))
+
+    matched.sort(key=lambda f: (f['date'], f['suffix']))
+    return matched, sorted(unmatched)
+
+
+def select_only(files, only: str):
+    """
+    Narrow the candidate list to the '|'-separated names in --only.
+
+    Each selector is either a full file name or just the suffix, e.g.
+    "report-2026-08-20-1.sql.bz2|2026-08-22". A selector that matches nothing
+    on disk is reported rather than quietly ignored; one naming a file outside
+    the mask is accepted, which makes --only the per-run escape hatch.
+    """
+    wanted = [s.strip() for s in only.split('|') if s.strip()]
+    by_name = {f['name'].lower(): f for f in files}
+    by_suffix = {f['suffix'].lower(): f for f in files}
+
+    chosen, unknown = [], []
+    for sel in wanted:
+        key = sel.lower()
+        f = by_name.get(key) or by_suffix.get(key)
+        if f is None and not key.endswith('.sql.bz2'):
+            f = by_name.get(f"report-{key}.sql.bz2")
+        if f is not None:
+            if f not in chosen:
+                chosen.append(f)
+            continue
+        # Not discovered — maybe it is a file the mask rejects. Try it directly.
+        name = sel if sel.endswith('.sql.bz2') else f"report-{sel}.sql.bz2"
+        forced, reason = describe_report_file(name, forced=True)
+        if forced is not None:
+            chosen.append(forced)
+        else:
+            unknown.append((sel, reason))
+
+    chosen.sort(key=lambda f: (f['date'], f['suffix']))
+    return chosen, unknown
+
+
+def load_tracking(conn):
+    cur = conn.cursor(dictionary=True)
+    cur.execute(f"SELECT file_name, file_size, status, rows_imported, "
+                f"target_table, finished_at, error FROM {TRACKING_TABLE}")
+    rows = {r['file_name']: r for r in cur.fetchall()}
+    cur.close()
+    return rows
+
+
+def mark_started(conn, f, table_name):
+    """Claim a file as in-flight, clearing any result from an earlier attempt."""
+    cur = conn.cursor()
+    cur.execute(f"""
+        INSERT INTO {TRACKING_TABLE}
+            (file_name, report_date, file_size, file_mtime, target_table,
+             status, started_at)
+        VALUES (%s, %s, %s, %s, %s, 'running', NOW()) AS new
+        ON DUPLICATE KEY UPDATE
+            report_date   = new.report_date,
+            file_size     = new.file_size,
+            file_mtime    = new.file_mtime,
+            target_table  = new.target_table,
+            status        = 'running',
+            started_at    = NOW(),
+            finished_at   = NULL,
+            rows_imported = NULL,
+            malformed     = NULL,
+            duration_sec  = NULL,
+            error         = NULL
+    """, (f['name'], f['date'], f['size'], f['mtime'], table_name))
+    cur.close()
+
+
+def mark_finished(conn, f, rows, malformed, seconds):
+    cur = conn.cursor()
+    cur.execute(f"""UPDATE {TRACKING_TABLE}
+                    SET status = 'done', rows_imported = %s, malformed = %s,
+                        duration_sec = %s, finished_at = NOW(), error = NULL
+                    WHERE file_name = %s""",
+                (rows, malformed, int(seconds), f['name']))
+    cur.close()
+
+
+def mark_failed(conn, f, error, seconds):
+    cur = conn.cursor()
+    cur.execute(f"""UPDATE {TRACKING_TABLE}
+                    SET status = 'failed', duration_sec = %s,
+                        finished_at = NOW(), error = %s
+                    WHERE file_name = %s""",
+                (int(seconds), str(error)[:4000], f['name']))
+    cur.close()
+
+
+def plan_imports(files, tracked, retry_failed: bool):
+    """
+    Sort discovered files into what to do with each.
+
+    todo      — never imported, or a retry that was explicitly asked for
+    imported  — status 'done'; left alone and recommended for archiving
+    broken    — status 'failed' or 'running' (a run that died mid-file)
+    changed   — 'done' but the file on disk is no longer the one imported
+    """
+    todo, imported, broken, changed = [], [], [], []
+    for f in files:
+        rec = tracked.get(f['name'])
+        if rec is None:
+            todo.append(f)
+        elif rec['status'] == 'done':
+            imported.append((f, rec))
+            if rec['file_size'] != f['size']:
+                changed.append((f, rec))
+        else:
+            broken.append((f, rec))
+            if retry_failed:
+                todo.append(f)
+    return todo, imported, broken, changed
+
+
+def print_plan(files, unmatched, todo, imported, broken, changed, retry_failed):
+    print(f"\n=== {DUMP_DIR}: {len(files)} report dump(s) found ===")
+
+    if imported:
+        total = sum(f['size'] for f, _ in imported)
+        rows = sum(r['rows_imported'] or 0 for _, r in imported)
+        print(f"\nAlready imported — not touched ({len(imported)} file(s), "
+              f"{total / 1024**3:.1f} GB, {rows:,} rows):")
+        width = max(len(f['name']) for f, _ in imported)
+        for f, rec in imported:
+            print(f"   {f['name']:<{width}}  {(rec['rows_imported'] or 0):>12,} "
+                  f"rows  imported {rec['finished_at']}")
+
+    if changed:
+        print(f"\nWARNING: {len(changed)} imported file(s) differ on disk from "
+              f"what was imported — replaced or still downloading:")
+        for f, rec in changed:
+            print(f"   {f['name']}  tracked {rec['file_size']:,} B, "
+                  f"now {f['size']:,} B  (left alone; delete its tracking row "
+                  f"to reimport)")
+
+    if broken:
+        print(f"\nATTENTION: {len(broken)} file(s) from an earlier run did not "
+              f"finish:")
+        for f, rec in broken:
+            why = (rec['error'] or '').splitlines()[0][:120] if rec['error'] \
+                else 'interrupted before it could finish'
+            print(f"   {f['name']}  [{rec['status']}]  {why}")
+        if not retry_failed:
+            print("\n   These are NOT retried automatically. The spots tables use "
+                  "SummingMergeTree,\n   so rows from the partial run are already "
+                  "in ClickHouse and importing the\n   same file again would add "
+                  "to their cnt instead of replacing them. Check the\n   target "
+                  "table, then rerun with --retry-failed once you are satisfied.")
+
+    if unmatched:
+        print(f"\nIgnored ({len(unmatched)}) — add to EXTRA_REPORT_FILES or "
+              f"name in --only to import anyway:")
+        for name, reason in unmatched:
+            print(f"   {name}  ({reason})")
+
+    if todo:
+        total = sum(f['size'] for f in todo)
+        print(f"\nTo import ({len(todo)} file(s), {total / 1024**3:.1f} GB):")
+        width = max(len(f['name']) for f in todo)
+        for f in todo:
+            print(f"   {f['name']:<{width}}  {f['size'] / 1024**2:>8,.0f} MB  "
+                  f"-> {spots_table_name(f['suffix'])}"
+                  f"{'   [exception]' if f.get('forced') else ''}")
+    else:
+        print("\nNothing new to import.")
+
+
+def recommend_archive(imported):
+    """Suggest moving finished dumps aside; never moves anything itself."""
+    if not imported:
         return
+    total = sum(f['size'] for f, _ in imported)
+    print(f"\n--- Recommended: archive {len(imported)} imported dump(s), "
+          f"{total / 1024**3:.1f} GB ---")
+    print(f"They are recorded in {TRACKING_TABLE} and will never be imported "
+          f"again, so they\nonly cost space in {DUMP_DIR}. To move them aside "
+          f"(PowerShell):\n")
+    names = ",".join(f"'{f['name']}'" for f, _ in imported)
+    print(f"    New-Item -ItemType Directory -Force '{ARCHIVE_DIR}'")
+    print(f"    {names} | ForEach-Object {{ "
+          f"Move-Item (Join-Path '{DUMP_DIR}' $_) '{ARCHIVE_DIR}' }}")
 
-    print(f"\n=== Processing {len(reportSuffix)} file(s), "
-          f"{PARSE_WORKERS} parse workers / {UPLOAD_THREADS} upload threads ===")
 
-    for report in reportSuffix:
+def processReportFiles(zone_tables, retry_failed=False, dry_run=False, only=None):
+    mysqlConn = connectToMySQLDB('main')
+    if mysqlConn is None:
+        return
+    # Reads and writes share this connection for the whole run; without
+    # autocommit the first SELECT would pin a REPEATABLE READ snapshot.
+    mysqlConn.autocommit = True
+
+    try:
+        ensure_tracking_table(mysqlConn)
+        files, unmatched = discover_report_files()
+
+        if only:
+            files, unknown = select_only(files, only)
+            if unknown:
+                print(f"\n--only: {len(unknown)} selector(s) matched nothing:")
+                for sel, reason in unknown:
+                    print(f"   {sel}  ({reason})")
+            if not files:
+                print("--only matched no importable file; nothing to do.")
+                return
+            unmatched = []          # the mask is irrelevant under --only
+            print(f"\n--only: restricted to {len(files)} file(s): "
+                  f"{', '.join(f['name'] for f in files)}")
+
+        tracked = load_tracking(mysqlConn)
+        todo, imported, broken, changed = plan_imports(files, tracked, retry_failed)
+
+        print_plan(files, unmatched, todo, imported, broken, changed, retry_failed)
+        if only and imported and not todo:
+            print("\nThe selected file(s) are already imported. To redo one, "
+                  f"delete its row from {TRACKING_TABLE} first — and remember "
+                  "the\nspots tables are SummingMergeTree, so a second import "
+                  "adds to cnt rather than replacing it.")
+        if not only:
+            recommend_archive(imported)
+
+        if dry_run:
+            print("\n[--dry-run] Stopping before any import.")
+            return
+        if not todo:
+            return
+
+        # One file at a time: a single file already keeps every core busy
+        # (PARSE_WORKERS processes plus the decompressor's own threads), so
+        # running files concurrently only adds memory pressure and ClickHouse
+        # merge load.
+        client = connectToClickHouseDB()
+        if not client:
+            return
+
+        print(f"\n=== Importing {len(todo)} file(s), {PARSE_WORKERS} parse "
+              f"workers / {UPLOAD_THREADS} upload threads ===")
+
+        # Started once for the whole run rather than per file: see
+        # make_parse_pool() for why that matters.
+        pool_t0 = time.monotonic()
+        pool = make_parse_pool(zone_tables)
+        print(f"Parse pool ready in {time.monotonic() - pool_t0:.1f}s "
+              f"(shared by all {len(todo)} file(s))")
+
+        ok = failed = 0
         try:
-            process_report_dump_file(report, zone_tables, client)
-            print(f"[{report}] done")
-        except Exception as exc:
-            print(f"[{report}] FAILED: {exc}")
+            for f in todo:
+                table_name = spots_table_name(f['suffix'])
+                mark_started(mysqlConn, f, table_name)
+                started = time.monotonic()
+                try:
+                    rows, malformed = process_report_dump_file(
+                        f['suffix'], zone_tables, client, file_name=f['name'],
+                        pool=pool)
+                    mark_finished(mysqlConn, f, rows, malformed,
+                                  time.monotonic() - started)
+                    ok += 1
+                    print(f"[{f['suffix']}] done — {rows:,} rows -> {table_name}")
+                except KeyboardInterrupt:
+                    mark_failed(mysqlConn, f, 'interrupted by user',
+                                time.monotonic() - started)
+                    print(f"\n[{f['suffix']}] INTERRUPTED — marked failed in "
+                          f"{TRACKING_TABLE}")
+                    raise
+                except Exception as exc:
+                    mark_failed(mysqlConn, f, exc, time.monotonic() - started)
+                    failed += 1
+                    print(f"[{f['suffix']}] FAILED: {exc}")
+        finally:
+            pool.shutdown()
+
+        print(f"\n=== {ok} imported, {failed} failed ===")
+        if failed:
+            print(f"Failed files stay in {TRACKING_TABLE} with status 'failed'; "
+                  f"see the note above before retrying.")
+    finally:
+        if mysqlConn.is_connected():
+            mysqlConn.close()
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Import every new report-YYYY-MM-DD.sql.bz2 from DUMP_DIR "
+                    "into ClickHouse. Files already recorded as imported in "
+                    f"{TRACKING_TABLE} are skipped.")
+    p.add_argument('--dry-run', action='store_true',
+                   help="show what would be imported and stop")
+    p.add_argument('--retry-failed', action='store_true',
+                   help="also reimport files left at 'failed' or 'running' by "
+                        "an earlier run (may double-count rows already in "
+                        "ClickHouse — read the warning first)")
+    p.add_argument('--only', metavar='A|B|C', default=None,
+                   help="import only these dumps, '|'-separated. Each is a "
+                        "file name or just its suffix, e.g. "
+                        "\"report-2026-08-20-1.sql.bz2|2026-08-22\". Accepts "
+                        "names the mask would otherwise reject.")
+    return p.parse_args(argv)
 
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    args = parse_args()
     try:
         startDT = datetime.now()
         print("CSV import program started at: " + str(startDT))
 
-        zone_tables = getStationZonesInfo()
+        # --dry-run only reports the plan; building the zone tables costs a
+        # full scan of the station table and nothing in the plan needs them.
+        zone_tables = ({}, [], [], []) if args.dry_run else getStationZonesInfo()
 
-        if len(zone_tables[0]) > 0:
-            processReportFiles(zone_tables)
+        if args.dry_run or len(zone_tables[0]) > 0:
+            processReportFiles(zone_tables, retry_failed=args.retry_failed,
+                               dry_run=args.dry_run, only=args.only)
         else:
             print('Error - station zone table is empty')
 
         print(f"CSV import program ended at: {str(datetime.now())}, "
               f"total time spent: {str(datetime.now() - startDT)}")
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
     except Exception as e:
         print("Processing error: ", e)

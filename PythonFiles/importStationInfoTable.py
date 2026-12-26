@@ -1,7 +1,7 @@
 """
-stationInfo dump  ->  main.ft8_stationinfo_<year>  in a single pass.
+stationInfo dump  ->  ft8_stationinfo table  ->  ITU zones, in one command.
 
-Replaces the two manual steps that used to be needed after every PSKReporter
+Replaces the three manual steps that used to be needed after every PSKReporter
 snapshot:
 
     1. restore stationInfo-yearto-*.sql.bz2 into main.stationinfo
@@ -9,16 +9,22 @@ snapshot:
        SELECT id, callsign, dxcc_id, LEFT(locator, 6), lastseen, 0
        FROM main.stationinfo
        WHERE locator IS NOT NULL AND dxcc_id IS NOT NULL
+    3. python dbZoneFiller.py
 
-Loading the full dump first costs an extra ~45M-row table and a second full
-scan to produce a table ~15x smaller. Here the bz2 is decompressed on several
-C threads, the INSERT statements are parsed in a process pool, and only the
-six columns that survive the WHERE clause are written straight to the target
-table. The staging table is never created.
+Steps 1 and 2 are fused: loading the full dump first costs an extra ~50M-row
+staging table and a second full scan to produce a table ~16x smaller. Here the
+bz2 is decompressed on several C threads, the INSERT statements are parsed in a
+process pool, and only the six columns that survive the WHERE clause are
+written straight to the target table. The staging table is never created.
+Step 3 then runs dbZoneFiller over whatever the import left at ituZone = 0.
+
+The target table name comes from dbZoneFiller.FT__STATIONINFO_TABLENAME so the
+two scripts cannot drift apart; --table overrides it for both.
 
 Usage:
-    python importStationInfoTable.py                        # default dump, upsert
+    python importStationInfoTable.py                        # default dump, upsert, + zones
     python importStationInfoTable.py --mode rebuild         # truncate first
+    python importStationInfoTable.py --skip-zones           # import only, no step 3
     python importStationInfoTable.py --file D:/x.sql.bz2 --table main.ft8_stationinfo_2025
     python importStationInfoTable.py --dry-run              # parse only, no writes
 """
@@ -332,7 +338,7 @@ class ImportStatus:
         el = str(timedelta(seconds=int(self.elapsed)))
         skipped = self.no_locator + self.no_dxcc + self.no_callsign
         print(f"\n\n{'=' * 68}")
-        print(f"  Import finished in   {el}   (mode: {mode})")
+        print(f"  Steps 1+2/3 finished in {el}   (mode: {mode})")
         print(f"  Target table         {table}")
         print(f"  Decompressed         {self.decompressed / 1024**3:.2f} GB")
         print(f"  {'-' * 64}")
@@ -351,7 +357,10 @@ class ImportStatus:
               f"   ({after['rows'] - before['rows']:+,})")
         print(f"  ituZone resolved     {before['zoned']:,}  ->  {after['zoned']:,}")
         print(f"  ituZone pending      {before['pending']:,}  ->  {after['pending']:,}"
-              f"   (run dbZoneFiller.py)")
+              f"   (step 3 input)")
+        if before['unresolved'] or after['unresolved']:
+            print(f"  ituZone unresolvable {before['unresolved']:,}  ->  "
+                  f"{after['unresolved']:,}   (grid could not be mapped)")
         print(f"  lastseen range       {after['seen_min']}  ..  {after['seen_max']}")
         if self.foreign:
             print(f"  NOTE: ignored {self.foreign} INSERT line(s) for other tables")
@@ -380,7 +389,18 @@ CREATE TABLE IF NOT EXISTS {table} (
 
 
 def connect():
-    return mysql.connector.connect(**MYSQL_CFG)
+    """
+    Open a connection with autocommit on.
+
+    This matters for more than convenience. InnoDB defaults to REPEATABLE READ,
+    so the first SELECT on a connection pins a snapshot for the rest of its
+    transaction. The writer threads commit on their own connections, so a
+    non-autocommit reader would still see the pre-import snapshot and the
+    before/after report would claim nothing had changed.
+    """
+    conn = mysql.connector.connect(**MYSQL_CFG)
+    conn.autocommit = True
+    return conn
 
 
 def build_statement(table: str, mode: str, values: bytes) -> bytes:
@@ -396,6 +416,14 @@ def build_statement(table: str, mode: str, values: bytes) -> bytes:
               answer only changes when the grid does. Assignments are applied
               left to right, so `grid` still holds the stored value while
               ituZone is evaluated, and is overwritten on the next line.
+
+              Note that upsert only ever adds and refreshes. PSKReporter's
+              "yearto" window moves, so each snapshot drops stations that fell
+              out of it (the 2026-12 dump omits ~615k ids the 2026-08 one had).
+              Those rows stay behind, which is usually what you want — spots in
+              older report dumps still reference them, and flyImportReportTable
+              discards any spot whose station id it cannot resolve. Use rebuild
+              when the table should mirror one snapshot exactly instead.
     """
     cols = (f"INSERT INTO {table} "
             "(`id`,`callsign`,`dxcc_id`,`grid`,`lastseen`,`ituZone`) VALUES ").encode()
@@ -415,12 +443,21 @@ def build_statement(table: str, mode: str, values: bytes) -> bytes:
 
 
 def table_stats(conn, table: str) -> dict:
+    """
+    Snapshot of the target table for the before/after report.
+
+    `pending` uses dbZoneFiller's own selection criteria, so the number shown
+    here is exactly the number of rows step 3 will work through. `unresolved`
+    is its -1 marker for a grid it could not map, which it never retries.
+    """
     cur = conn.cursor()
-    cur.execute(f"SELECT COUNT(*), SUM(ituZone > 0), SUM(ituZone = 0 OR ituZone IS NULL), "
-                f"MIN(lastseen), MAX(lastseen) FROM {table}")
-    rows, zoned, pending, seen_min, seen_max = cur.fetchone()
+    cur.execute(f"SELECT COUNT(*), SUM(ituZone > 0), "
+                f"SUM((ituZone = 0 OR ituZone IS NULL) AND grid != ''), "
+                f"SUM(ituZone = -1), MIN(lastseen), MAX(lastseen) FROM {table}")
+    rows, zoned, pending, unresolved, seen_min, seen_max = cur.fetchone()
     cur.close()
     return dict(rows=rows or 0, zoned=int(zoned or 0), pending=int(pending or 0),
+                unresolved=int(unresolved or 0),
                 seen_min=seen_min, seen_max=seen_max)
 
 
@@ -487,7 +524,10 @@ def run_import(dump_file: str, table: str, mode: str, dry_run: bool) -> int:
     conn.commit()
 
     before = table_stats(conn, table)
-    print(f"\nSource dump    {dump_file}  ({compressed_size / 1024**2:.0f} MB compressed)")
+    print(f"\n{'=' * 68}")
+    print(f"  Steps 1+2/3 — dump -> {table} (single pass)")
+    print(f"{'=' * 68}")
+    print(f"Source dump    {dump_file}  ({compressed_size / 1024**2:.0f} MB compressed)")
     print(f"Dump schema    {len(columns)} columns, reading "
           f"{', '.join(WANTED)} (group {', '.join(str(g) for g in groups)})")
     print(f"Target table   {table}  "
@@ -590,11 +630,42 @@ def run_import(dump_file: str, table: str, mode: str, dry_run: bool) -> int:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def default_table_for(dump_file: str) -> str:
-    """ft8_stationinfo_<year> taken from the dump name, e.g. ...-2026-12-01 -> 2026."""
-    m = re.search(r"(\d{4})-\d{2}-\d{2}", os.path.basename(dump_file))
-    year = m.group(1) if m else time.strftime('%Y')
-    return f"main.ft8_stationinfo_{year}"
+def load_zone_filler():
+    """
+    Import dbZoneFiller on demand.
+
+    Deliberately not a top-level import: dbZoneFiller loads Ft8ChartGen.dll
+    through ctypes at import time, and ProcessPoolExecutor re-imports this
+    module in every parse worker on spawn, which would load the DLL eight more
+    times for nothing. main() runs only in the parent process.
+    """
+    here = os.path.dirname(os.path.realpath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import dbZoneFiller
+    return dbZoneFiller
+
+
+def fill_itu_zones(table: str) -> int:
+    """
+    Step 3: resolve the ITU zone of every station the import left at zero.
+
+    dbZoneFiller reads its table name from a module global on each call, so
+    pointing it at `table` keeps --table working for the whole pipeline.
+    """
+    print(f"\n\n{'=' * 68}")
+    print(f"  Step 3/3 — ITU zones (dbZoneFiller) -> {table}")
+    print(f"{'=' * 68}")
+    try:
+        zone_filler = load_zone_filler()
+    except (ImportError, OSError) as exc:
+        print(f"Could not load dbZoneFiller ({exc}).")
+        print(f"The import itself succeeded — run it by hand to finish step 3.")
+        return 1
+
+    zone_filler.FT__STATIONINFO_TABLENAME = table
+    zone_filler.main()
+    return 0
 
 
 def main(argv=None) -> int:
@@ -602,28 +673,46 @@ def main(argv=None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--file', default=DUMP_FILE, help="stationInfo .sql.bz2 dump")
     p.add_argument('--table', default=None,
-                   help="target table (default: derived from the dump's year)")
+                   help="target table (default: dbZoneFiller's "
+                        "FT__STATIONINFO_TABLENAME)")
     p.add_argument('--mode', choices=('upsert', 'rebuild'), default='upsert',
                    help="upsert: refresh in place, keep ituZone where the grid is "
                         "unchanged (default). rebuild: truncate first, every "
                         "ituZone has to be recomputed")
     p.add_argument('--dry-run', action='store_true',
-                   help="parse and report, write nothing")
+                   help="parse and report, write nothing (skips step 3)")
+    p.add_argument('--skip-zones', action='store_true',
+                   help="stop after the import, do not run dbZoneFiller")
     args = p.parse_args(argv)
 
-    table = args.table or default_table_for(args.file)
+    # One definition of the table name for the whole pipeline: dbZoneFiller's.
+    table = args.table or load_zone_filler().FT__STATIONINFO_TABLENAME
+
     started = time.strftime('%Y-%m-%d %H:%M:%S')
     print(f"stationInfo import started at {started}")
 
     try:
-        return run_import(args.file, table, args.mode, args.dry_run)
+        rc = run_import(args.file, table, args.mode, args.dry_run)
     except KeyboardInterrupt:
         print("\n\nInterrupted. Batches already sent are committed; rerun in "
               "upsert mode to finish.")
         return 130
-    except (MySQLError, FileNotFoundError) as exc:
+    except (MySQLError, FileNotFoundError, ValueError) as exc:
         print(f"\nImport failed: {exc}")
         return 1
+
+    if rc != 0:
+        print("\nSkipping step 3 — the import did not finish cleanly.")
+        return rc
+    if args.dry_run or args.skip_zones:
+        return rc
+
+    try:
+        return fill_itu_zones(table)
+    except KeyboardInterrupt:
+        print("\n\nInterrupted. Zones up to the last commit are saved; rerun "
+              "dbZoneFiller.py to finish.")
+        return 130
 
 
 if __name__ == '__main__':

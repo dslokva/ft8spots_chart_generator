@@ -7,7 +7,7 @@ from datetime import timedelta
 
 FT__STATIONINFO_TABLENAME = "main.ft8_stationinfo_2026"
 
-BATCH_SIZE = 5000   # rows per read chunk and per write commit
+BATCH_SIZE = 15000   # rows per read chunk and per write commit
 
 dir_path = os.path.dirname(os.path.realpath(__file__))
 
