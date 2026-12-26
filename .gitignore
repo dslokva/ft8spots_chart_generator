@@ -4,3 +4,5 @@ venv/
 ExampleFiles/report-2023-01-01.sql.bz2
 .gitignore
 ExampleFiles/*
+__pycache__/
+*.pyc

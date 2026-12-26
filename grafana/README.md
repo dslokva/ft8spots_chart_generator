@@ -36,11 +36,13 @@ Distance quantiles use `quantilesTDigestWeighted` state columns (weight = spot
 count); query them with `…Merge` / `…MergeIf`. Times are stored in **UTC**; the
 `$tz` textbox variable (integer hours) rotates every hour axis to local time.
 
-Geomagnetic conditions (K/A indices, 1994 → today) live alongside in
-`geomag_daily_latest` and `geomag_k_3h_latest`, loaded by
-`PythonFiles/KAextractor.py` — see
+Space-weather conditions live alongside, loaded by
+`../PythonFiles/Geo-Mag-Data/KAextractor.py` from NOAA/SWPC: `space_wx_daily` (start here —
+planetary Ap/Kp/G joined to F10.7, sunspots and flare counts, 1994 → today),
+plus `geomag_k_3h_latest` (3-hourly K), `geomag_daily_latest`, `solar_daily_latest`
+and `particle_daily_latest` (1994-2020 only). See
 [`PythonFiles/Geo-Mag-Data/README.md`](../PythonFiles/Geo-Mag-Data/README.md)
-for the schema and example queries. No dashboard uses them yet.
+for the schema, the HF rationale and example queries. No dashboard uses them yet.
 
 ## Dashboards
 

@@ -480,7 +480,7 @@ def _upload_existing_csv(csv_path, table_name, reportSuffix):
 # BrokenProcessPool from taking the rest of the run down with it.
 @benchmark
 def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
-                             file_name=None):
+                             file_name=None, stats=None):
     """
     bz2 dump → ClickHouse in a single pass.
 
@@ -497,6 +497,9 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
     file_name defaults to the conventional report-<suffix>.sql.bz2, but is
     passed explicitly for dumps whose name does not follow it.
 
+    stats, when given, is filled in with the rows and malformed counts even if
+    this raises — the caller records them so a later run knows whether a failed
+    attempt left anything behind in ClickHouse.
     """
     if not clickhouseClient:
         raise RuntimeError("No valid Clickhouse client")
@@ -579,6 +582,11 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
         if writer is not None:
             write_q.put(None)
             writer.join()
+        # Set after the uploaders have drained, so this is what actually
+        # reached ClickHouse — including on the failure path.
+        if stats is not None:
+            stats['rows'] = progress.count
+            stats['malformed'] = malformed
 
     progress.finish()
     if malformed:
@@ -785,23 +793,34 @@ def mark_finished(conn, f, rows, malformed, seconds):
     cur.close()
 
 
-def mark_failed(conn, f, error, seconds):
+def mark_failed(conn, f, error, seconds, rows=0):
+    """
+    Record a failure, including how many rows had already been uploaded.
+
+    That count is what makes the next run's retry decision possible: a file
+    that failed having uploaded nothing can be reimported freely, while one
+    that got part way through has rows in ClickHouse that a second import
+    would add to rather than replace.
+    """
     cur = conn.cursor()
     cur.execute(f"""UPDATE {TRACKING_TABLE}
-                    SET status = 'failed', duration_sec = %s,
-                        finished_at = NOW(), error = %s
+                    SET status = 'failed', rows_imported = %s,
+                        duration_sec = %s, finished_at = NOW(), error = %s
                     WHERE file_name = %s""",
-                (int(seconds), str(error)[:4000], f['name']))
+                (rows, int(seconds), str(error)[:4000], f['name']))
     cur.close()
 
 
-def plan_imports(files, tracked, retry_failed: bool):
+def plan_imports(files, tracked, skip_failed: bool = False):
     """
     Sort discovered files into what to do with each.
 
-    todo      — never imported, or a retry that was explicitly asked for
+    todo      — never imported, plus anything left 'failed'/'running'
     imported  — status 'done'; left alone and recommended for archiving
-    broken    — status 'failed' or 'running' (a run that died mid-file)
+    broken    — status 'failed' or 'running' (a run that died mid-file); these
+                are retried unless skip_failed, and the ones that had already
+                uploaded rows are called out, since the spots tables are
+                SummingMergeTree and those rows will be counted twice
     changed   — 'done' but the file on disk is no longer the one imported
     """
     todo, imported, broken, changed = [], [], [], []
@@ -815,12 +834,17 @@ def plan_imports(files, tracked, retry_failed: bool):
                 changed.append((f, rec))
         else:
             broken.append((f, rec))
-            if retry_failed:
+            if not skip_failed:
                 todo.append(f)
     return todo, imported, broken, changed
 
 
-def print_plan(files, unmatched, todo, imported, broken, changed, retry_failed):
+def partial_rows(rec) -> int:
+    """Rows a failed attempt had already pushed to ClickHouse."""
+    return int(rec['rows_imported'] or 0)
+
+
+def print_plan(files, unmatched, todo, imported, broken, changed, skip_failed):
     print(f"\n=== {DUMP_DIR}: {len(files)} report dump(s) found ===")
 
     if imported:
@@ -842,18 +866,28 @@ def print_plan(files, unmatched, todo, imported, broken, changed, retry_failed):
                   f"to reimport)")
 
     if broken:
-        print(f"\nATTENTION: {len(broken)} file(s) from an earlier run did not "
-              f"finish:")
+        dirty = [(f, rec) for f, rec in broken if partial_rows(rec)]
+        print(f"\n{len(broken)} file(s) from an earlier run did not finish"
+              f"{' — being retried' if not skip_failed else ''}:")
+        width = max(len(f['name']) for f, _ in broken)
         for f, rec in broken:
-            why = (rec['error'] or '').splitlines()[0][:120] if rec['error'] \
+            why = (rec['error'] or '').splitlines()[0][:100] if rec['error'] \
                 else 'interrupted before it could finish'
-            print(f"   {f['name']}  [{rec['status']}]  {why}")
-        if not retry_failed:
-            print("\n   These are NOT retried automatically. The spots tables use "
-                  "SummingMergeTree,\n   so rows from the partial run are already "
-                  "in ClickHouse and importing the\n   same file again would add "
-                  "to their cnt instead of replacing them. Check the\n   target "
-                  "table, then rerun with --retry-failed once you are satisfied.")
+            got = partial_rows(rec)
+            landed = (f"{got:,} rows already uploaded" if got
+                      else "nothing uploaded, clean retry")
+            print(f"   {f['name']:<{width}}  [{rec['status']}]  {landed}")
+            print(f"   {'':<{width}}   {why}")
+
+        if skip_failed:
+            print("\n   --skip-failed given, so these are left as they are.")
+        elif dirty:
+            print(f"\n   WARNING: {len(dirty)} of them had already uploaded rows. "
+                  f"A dump spans many days,\n   so those rows cannot be dropped by "
+                  f"partition — the spots tables are\n   SummingMergeTree, and "
+                  f"reimporting will ADD to the cnt of the rows that\n   already "
+                  f"landed rather than replacing them. Use --skip-failed if you "
+                  f"would\n   rather clean up first.")
 
     if unmatched:
         print(f"\nIgnored ({len(unmatched)}) — add to EXTRA_REPORT_FILES or "
@@ -889,7 +923,7 @@ def recommend_archive(imported):
           f"Move-Item (Join-Path '{DUMP_DIR}' $_) '{ARCHIVE_DIR}' }}")
 
 
-def processReportFiles(zone_tables, retry_failed=False, dry_run=False, only=None):
+def processReportFiles(zone_tables, skip_failed=False, dry_run=False, only=None):
     mysqlConn = connectToMySQLDB('main')
     if mysqlConn is None:
         return
@@ -915,9 +949,9 @@ def processReportFiles(zone_tables, retry_failed=False, dry_run=False, only=None
                   f"{', '.join(f['name'] for f in files)}")
 
         tracked = load_tracking(mysqlConn)
-        todo, imported, broken, changed = plan_imports(files, tracked, retry_failed)
+        todo, imported, broken, changed = plan_imports(files, tracked, skip_failed)
 
-        print_plan(files, unmatched, todo, imported, broken, changed, retry_failed)
+        print_plan(files, unmatched, todo, imported, broken, changed, skip_failed)
         if only and imported and not todo:
             print("\nThe selected file(s) are already imported. To redo one, "
                   f"delete its row from {TRACKING_TABLE} first — and remember "
@@ -948,23 +982,28 @@ def processReportFiles(zone_tables, retry_failed=False, dry_run=False, only=None
             table_name = spots_table_name(f['suffix'])
             mark_started(mysqlConn, f, table_name)
             started = time.monotonic()
+            stats: dict = {}
             try:
                 rows, malformed = process_report_dump_file(
-                    f['suffix'], zone_tables, client, file_name=f['name'])
+                    f['suffix'], zone_tables, client, file_name=f['name'],
+                    stats=stats)
                 mark_finished(mysqlConn, f, rows, malformed,
                               time.monotonic() - started)
                 ok += 1
                 print(f"[{f['suffix']}] done — {rows:,} rows -> {table_name}")
             except KeyboardInterrupt:
+                got = stats.get('rows', 0)
                 mark_failed(mysqlConn, f, 'interrupted by user',
-                            time.monotonic() - started)
-                print(f"\n[{f['suffix']}] INTERRUPTED — marked failed in "
-                      f"{TRACKING_TABLE}")
+                            time.monotonic() - started, rows=got)
+                print(f"\n[{f['suffix']}] INTERRUPTED after {got:,} row(s) — "
+                      f"marked failed in {TRACKING_TABLE}")
                 raise
             except Exception as exc:
-                mark_failed(mysqlConn, f, exc, time.monotonic() - started)
+                got = stats.get('rows', 0)
+                mark_failed(mysqlConn, f, exc, time.monotonic() - started,
+                            rows=got)
                 failed += 1
-                print(f"[{f['suffix']}] FAILED: {exc}")
+                print(f"[{f['suffix']}] FAILED after {got:,} row(s): {exc}")
 
         print(f"\n=== {ok} imported, {failed} failed ===")
         if failed:
@@ -982,10 +1021,12 @@ def parse_args(argv=None):
                     f"{TRACKING_TABLE} are skipped.")
     p.add_argument('--dry-run', action='store_true',
                    help="show what would be imported and stop")
+    p.add_argument('--skip-failed', action='store_true',
+                   help="leave files left at 'failed' or 'running' by an "
+                        "earlier run alone; by default they are reimported")
     p.add_argument('--retry-failed', action='store_true',
-                   help="also reimport files left at 'failed' or 'running' by "
-                        "an earlier run (may double-count rows already in "
-                        "ClickHouse — read the warning first)")
+                   help="accepted for compatibility; retrying failed files is "
+                        "now the default")
     p.add_argument('--only', metavar='A|B|C', default=None,
                    help="import only these dumps, '|'-separated. Each is a "
                         "file name or just its suffix, e.g. "
@@ -1006,7 +1047,7 @@ if __name__ == "__main__":
         zone_tables = ({}, [], [], []) if args.dry_run else getStationZonesInfo()
 
         if args.dry_run or len(zone_tables[0]) > 0:
-            processReportFiles(zone_tables, retry_failed=args.retry_failed,
+            processReportFiles(zone_tables, skip_failed=args.skip_failed,
                                dry_run=args.dry_run, only=args.only)
         else:
             print('Error - station zone table is empty')
