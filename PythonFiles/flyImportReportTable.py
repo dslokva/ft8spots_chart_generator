@@ -101,15 +101,21 @@ def benchmark(method):
     return timed
 
 
-def _enable_ansi() -> bool:
+def _enable_ansi(force: bool = False) -> bool:
     """
     Turn on VT escape processing and report whether live redrawing is usable.
 
     False for anything that is not a terminal — a pipe, a log file, PyCharm's
     captured output — so those get plain scrolling lines instead of a screenful
     of escape codes.
+
+    `force` overrides the isatty() test for a consumer that does understand VT
+    but does not look like a terminal. Note that PyCharm's Run console is the
+    opposite case: it renders colour but ignores cursor movement, so forcing it
+    there produces a mess. The fix for PyCharm is its "Emulate terminal in
+    output console" option, which makes isatty() true and needs no flag.
     """
-    if not sys.stdout.isatty():
+    if not force and not sys.stdout.isatty():
         return False
     if os.name == 'nt':
         try:
@@ -118,7 +124,9 @@ def _enable_ansi() -> bool:
             # ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL | ENABLE_VT_PROCESSING
             k.SetConsoleMode(k.GetStdHandle(-11), 7)
         except Exception:
-            return False
+            # Not a real console handle. Caller asked for it anyway, so take
+            # them at their word rather than silently dropping to plain lines.
+            return force
     return True
 
 
@@ -185,7 +193,8 @@ class Dashboard:
 
     WIDTH = 74
 
-    def __init__(self, files: list, interval: float = 0.25):
+    def __init__(self, files: list, interval: float = 0.25,
+                 line_interval: float = 5.0):
         self.files = files
         self.total_bytes = sum(f['size'] for f in files) or 1
         self.bytes_before = 0          # compressed bytes of finished files
@@ -196,7 +205,11 @@ class Dashboard:
         # perf_counter, not monotonic: monotonic has ~15.6 ms granularity on
         # Windows, which makes the rate read 0/s for the first few redraws.
         self._start = time.perf_counter()
+        # Redrawing in place is cheap, so it runs often. Scrolling lines are
+        # not: at the redraw interval a 50-minute file would log 12,000 of
+        # them, which is why the plain path gets its own, much slower clock.
         self._interval = interval
+        self._line_interval = line_interval
         self._last = 0.0
         self._lines = 0
         # Serialises every write to stdout: the heartbeat thread's redraws
@@ -304,7 +317,12 @@ class Dashboard:
                 self._rate_win.popleft()
             t0, r0 = self._rate_win[0]
             span = now - t0
-            return (self.cur_rows - r0) / span if span > 0 else 0.0
+            # Until the window has some width, a whole chunk's rows divided by
+            # the microsecond since the file opened reads as billions per
+            # second. Report nothing rather than a number that is pure noise.
+            if span < 0.5:
+                return 0.0
+            return (self.cur_rows - r0) / span
 
     @property
     def stalled(self) -> float:
@@ -326,7 +344,8 @@ class Dashboard:
         if LIVE and self._thread is not None:
             return
         now = time.perf_counter()
-        if not force and (now - self._last) < self._interval:
+        gap = self._interval if LIVE else self._line_interval
+        if not force and (now - self._last) < gap:
             return
         self._last = now
         if LIVE:
@@ -1404,6 +1423,16 @@ def parse_args(argv=None):
     p.add_argument('--retry-failed', action='store_true',
                    help="accepted for compatibility; retrying failed files is "
                         "now the default")
+    live = p.add_mutually_exclusive_group()
+    live.add_argument('--live', action='store_true',
+                      help="force the live redrawing block even though stdout "
+                           "does not look like a terminal. For a console that "
+                           "handles VT but fails isatty(); in PyCharm prefer "
+                           "its 'Emulate terminal in output console' option, "
+                           "since its plain Run console ignores cursor moves.")
+    live.add_argument('--no-live', action='store_true',
+                      help="never redraw in place; log one plain progress "
+                           "line every few seconds instead")
     p.add_argument('--only', metavar='A|B|C', default=None,
                    help="import only these dumps, '|'-separated. Each is a "
                         "file name or just its suffix, e.g. "
@@ -1415,9 +1444,20 @@ def parse_args(argv=None):
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     args = parse_args()
+
+    # Autodetection happens at import, before the flags are known; honour an
+    # explicit --live/--no-live over it.
+    if args.live:
+        LIVE = _enable_ansi(force=True)
+    elif args.no_live:
+        LIVE = False
+
     try:
         startDT = datetime.now()
         print("CSV import program started at: " + str(startDT))
+        if LIVE:
+            print("Live display on. If the block below is garbled, rerun with "
+                  "--no-live.")
 
         # --dry-run only reports the plan; building the zone tables costs a
         # full scan of the station table and nothing in the plan needs them.
