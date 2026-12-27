@@ -9,6 +9,7 @@ import threading
 import http.client
 import urllib.parse
 import multiprocessing
+from collections import deque
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ProcessPoolExecutor
@@ -83,15 +84,361 @@ def spots_table_name(reportSuffix: str) -> str:
     return f"spots_sum_grid_ll_{reportSuffix[:7].replace('-', '_')}"
 
 
+# Where stray one-off lines go. Dashboard.open() swaps this for its own emit()
+# so they land above the live block instead of inside it, where the next redraw
+# would move up over them and leave a duplicated border behind.
+_emit = print
+
+
 def benchmark(method):
     @wraps(method)
     def timed(*args, **kw):
         ts = time.monotonic()
         result = method(*args, **kw)
         te = time.monotonic()
-        print(f'{method.__name__}: {te - ts:2.3f} sec.')
+        _emit(f'{method.__name__}: {te - ts:2.3f} sec.')
         return result
     return timed
+
+
+def _enable_ansi() -> bool:
+    """
+    Turn on VT escape processing and report whether live redrawing is usable.
+
+    False for anything that is not a terminal — a pipe, a log file, PyCharm's
+    captured output — so those get plain scrolling lines instead of a screenful
+    of escape codes.
+    """
+    if not sys.stdout.isatty():
+        return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            # ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL | ENABLE_VT_PROCESSING
+            k.SetConsoleMode(k.GetStdHandle(-11), 7)
+        except Exception:
+            return False
+    return True
+
+
+LIVE = _enable_ansi()
+
+# 8-bit colour, dimmed labels, so the numbers are what the eye lands on
+C_RST, C_DIM, C_HI = '\033[0m', '\033[2m', '\033[1m'
+C_ACC, C_OK, C_WARN, C_BAD = '\033[38;5;39m', '\033[38;5;78m', '\033[38;5;214m', '\033[38;5;203m'
+
+
+_ANSI_RE = re.compile(r'\033\[[0-9;?]*[A-Za-z]')
+
+
+def _vislen(s: str) -> int:
+    """Printable width, ignoring colour escapes — what the padding must use."""
+    return len(_ANSI_RE.sub('', s))
+
+
+def _hms(seconds: float) -> str:
+    if seconds < 0 or seconds != seconds or seconds > 359999:
+        return '--:--'
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _bar(frac: float, width: int, colour: str = C_ACC) -> str:
+    """Block bar with an eighth-block leading edge, so it moves smoothly."""
+    frac = 0.0 if frac < 0 else (1.0 if frac > 1 else frac)
+    full, rem = divmod(int(frac * width * 8), 8)
+    # index 0 of the eighth-block table is a space, which would show as a gap
+    head = '' if (full >= width or rem == 0) else ' ▏▎▍▌▋▊▉'[rem]
+    body = '█' * full + head
+    return f"{colour}{body}{C_DIM}{'·' * (width - len(body))}{C_RST}"
+
+
+# Widest the right-hand "  100.0%  ETA 0:00:00" suffix ever gets. Bars are sized
+# against this rather than against the text actually rendered, so the bar keeps
+# its length when an ETA crosses an hour and grows two characters. In a block
+# that redraws in place, a bar that shortens reads as progress going backwards.
+_SUFFIX_W = len("  100.0%  ETA 0:00:00")
+
+# Rows/s is averaged over this many seconds. Long enough not to flicker between
+# redraws, short enough that a slowdown shows up while it is still happening.
+_RATE_WINDOW = 5.0
+
+
+class Dashboard:
+    """
+    Live, in-place status for a multi-file import.
+
+    Redraws one block in place on a terminal; on anything else it falls back to
+    the same throttled one-line-per-tick output this script used before, so
+    piping to a log stays readable.
+
+    On a terminal the redrawing is driven by a background thread rather than by
+    the pipeline calling tick(). The pipeline blocks whenever the upload queue
+    is full, which is exactly when the operator most wants to see something, and
+    a display driven from inside that loop freezes there — indistinguishable
+    from a hung process. The thread keeps the clocks, the rate and the stall
+    counter moving no matter where the import is parked.
+    """
+
+    WIDTH = 74
+
+    def __init__(self, files: list, interval: float = 0.25):
+        self.files = files
+        self.total_bytes = sum(f['size'] for f in files) or 1
+        self.bytes_before = 0          # compressed bytes of finished files
+        self.idx = 0
+        self.done = 0
+        self.failed = 0
+        self.run_rows = 0
+        # perf_counter, not monotonic: monotonic has ~15.6 ms granularity on
+        # Windows, which makes the rate read 0/s for the first few redraws.
+        self._start = time.perf_counter()
+        self._interval = interval
+        self._last = 0.0
+        self._lines = 0
+        # Serialises every write to stdout: the heartbeat thread's redraws
+        # against the main thread's per-file result lines.
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread = None
+        self.reset_file(files[0] if files else None)
+
+    # -- per-file state ---------------------------------------------------
+    def reset_file(self, f):
+        # Under the lock: the heartbeat must not catch this half-applied and
+        # draw the new file's name above the previous file's row counts.
+        with self._lock:
+            self.cur = f
+            self.cur_compressed = 0
+            self.cur_rows = 0
+            self.cur_malformed = 0
+            self.cur_decompressed = 0
+            self.parse_q = 0
+            self.upload_q = 0
+            self._file_start = time.perf_counter()
+            self._last_progress = self._file_start
+            # Seeded, so the first chunk's rows are divided by the time since
+            # the file opened, not by the millisecond since the first sample.
+            self._rate_win = deque([(self._file_start, 0)])
+
+    def start_file(self, i: int, f):
+        self.idx = i
+        self.reset_file(f)
+        if not LIVE:
+            print(f"\n[{f['suffix']}] starting — {f['size'] / 1024**2:,.0f} MB "
+                  f"({i}/{len(self.files)})", flush=True)
+
+    def end_file(self, f, ok: bool, rows: int):
+        self.bytes_before += f['size']
+        self.run_rows += rows
+        if ok:
+            self.done += 1
+        else:
+            self.failed += 1
+        if LIVE:
+            with self._lock:
+                # Leave the finished block in the scrollback as that file's
+                # record and start the next one below it.
+                self._lines = 0
+                sys.stdout.write('\n')
+                sys.stdout.flush()
+
+    def emit(self, text: str):
+        """
+        Print a line without the heartbeat thread scribbling over it.
+
+        Anything the import wants to say outside the block goes through here;
+        a bare print() would land between the cursor-up and the redraw.
+        """
+        if not LIVE:
+            print(text, flush=True)
+            return
+        with self._lock:
+            sys.stdout.write(text + '\n')
+            sys.stdout.flush()
+            self._lines = 0          # next redraw paints a fresh block below
+
+    # -- feeding -----------------------------------------------------------
+    def update(self, *, compressed=None, decompressed=None, rows=0,
+               malformed=0, parse_q=None, upload_q=None):
+        if compressed is not None:
+            self.cur_compressed = max(self.cur_compressed, compressed)
+        if decompressed is not None:
+            self.cur_decompressed = decompressed
+        self.cur_rows += rows
+        self.cur_malformed += malformed
+        if parse_q is not None:
+            self.parse_q = parse_q
+        if upload_q is not None:
+            self.upload_q = upload_q
+        if rows:
+            now = time.perf_counter()
+            with self._lock:
+                self._last_progress = now
+                self._rate_win.append((now, self.cur_rows))
+
+    # -- rendering ----------------------------------------------------------
+    @property
+    def elapsed(self) -> float:
+        """Seconds since the run started. Use this rather than reading _start,
+        which is a perf_counter value and must not be mixed with monotonic."""
+        return time.perf_counter() - self._start
+
+    @property
+    def rate(self) -> float:
+        """
+        Rows/s over the last few seconds, not since the file started.
+
+        A cumulative average is useless live: it stops responding after the
+        first minute and cannot show a slowdown at all. Measuring to `now`
+        rather than to the newest sample is what makes this decay towards 0
+        while the pipeline is parked, instead of holding the last good number.
+        """
+        now = time.perf_counter()
+        with self._lock:
+            cutoff = now - _RATE_WINDOW
+            while len(self._rate_win) > 1 and self._rate_win[0][0] < cutoff:
+                self._rate_win.popleft()
+            t0, r0 = self._rate_win[0]
+            span = now - t0
+            return (self.cur_rows - r0) / span if span > 0 else 0.0
+
+    @property
+    def stalled(self) -> float:
+        """Seconds since the last row arrived — non-zero only when parked."""
+        return time.perf_counter() - self._last_progress
+
+    @property
+    def file_frac(self) -> float:
+        return self.cur_compressed / self.cur['size'] if self.cur else 0.0
+
+    @property
+    def run_frac(self) -> float:
+        return (self.bytes_before + self.cur_compressed) / self.total_bytes
+
+    def tick(self, force: bool = False):
+        # With the heartbeat running the block redraws itself, so the pipeline
+        # only has to feed update() — and a tick() from inside the read loop
+        # would just add lock traffic to the hot path.
+        if LIVE and self._thread is not None:
+            return
+        now = time.perf_counter()
+        if not force and (now - self._last) < self._interval:
+            return
+        self._last = now
+        if LIVE:
+            self._redraw()
+        else:
+            self._print_line()
+
+    def _print_line(self):
+        el = time.perf_counter() - self._file_start
+        print(f"  [{self.cur['suffix']}] {self.file_frac*100:5.1f}%  "
+              f"{self.cur_rows:,} rows  {self.rate:,.0f}/s  "
+              f"ETA {_hms((1 - self.file_frac) * el / max(self.file_frac, 1e-9))}",
+              flush=True)
+
+    def _rows(self) -> list:
+        w = self.WIDTH
+        el_f = time.perf_counter() - self._file_start
+        el_r = time.perf_counter() - self._start
+        rate = self.rate
+        ff, rf = self.file_frac, self.run_frac
+        eta_f = (1 - ff) * el_f / ff if ff > 0.001 else -1
+        eta_r = (1 - rf) * el_r / rf if rf > 0.005 else -1
+        name = self.cur['name'] if self.cur else '-'
+        inner = w - 2
+
+        def row(content: str) -> str:
+            """One framed line, padded to the frame by printable width."""
+            pad = max(0, inner - 2 - _vislen(content))
+            return f"{C_DIM}│{C_RST} {content}{' ' * pad} {C_DIM}│{C_RST}"
+
+        def bar_row(frac: float, eta: float, colour: str) -> str:
+            suffix = f"  {C_HI}{frac*100:5.1f}%{C_RST}  {C_DIM}ETA{C_RST} {_hms(eta)}"
+            # Sized against the widest possible suffix, not this one — see
+            # _SUFFIX_W. Short ETAs leave the slack before the right border.
+            return row(_bar(frac, inner - 2 - _SUFFIX_W, colour) + suffix)
+
+        def pair(left: str, right: str) -> str:
+            """Left-aligned content with one field pushed to the right edge."""
+            gap = max(1, inner - 2 - _vislen(left) - _vislen(right))
+            return row(f"{left}{' ' * gap}{right}")
+
+        head, tail = ' FT8 spot import ', f" file {self.idx}/{len(self.files)} "
+        fill = max(0, inner - len(head) - len(tail) - 2)
+        out = [f"{C_DIM}╭─{C_RST}{C_HI}{head}{C_RST}{C_DIM}{'─' * fill}{tail}─╮{C_RST}"]
+
+        size = f"{self.cur['size'] / 1024**2:,.0f} MB" if self.cur else ''
+        out.append(pair(f"{C_HI}{name}{C_RST}", f"{C_DIM}{size}{C_RST}"))
+        out.append(bar_row(ff, eta_f, C_ACC))
+        out.append(row(''))
+        out.append(row(f"{C_DIM}rows{C_RST} {C_ACC}{self.cur_rows:>13,}{C_RST}   "
+                       f"{C_DIM}rate{C_RST} {C_ACC}{rate:>11,.0f}/s{C_RST}   "
+                       f"{C_DIM}read{C_RST} {self.cur_decompressed / 1024**3:>5.2f} GB"))
+        mal = (f"{C_WARN}{self.cur_malformed:,}{C_RST}" if self.cur_malformed
+               else f"{C_DIM}none{C_RST}")
+        # A full upload queue parks the read loop; say so rather than leaving a
+        # block that has simply stopped changing, which reads as a hung process.
+        held = self.stalled
+        wait = (f"   {C_WARN}waiting{C_RST} {_hms(held)}" if held > 3 else '')
+        out.append(row(f"{C_DIM}queue{C_RST} parse {self.parse_q:>2} {C_DIM}·{C_RST} "
+                       f"upload {self.upload_q:>2}   {C_DIM}malformed{C_RST} {mal}"
+                       f"{wait}"))
+        out.append(f"{C_DIM}├{'─' * inner}┤{C_RST}")
+        stat = (f"{C_OK}{self.done} done{C_RST} {C_DIM}·{C_RST} "
+                f"{(C_BAD if self.failed else C_DIM)}{self.failed} failed{C_RST} "
+                f"{C_DIM}·{C_RST} {len(self.files) - self.done - self.failed} left")
+        out.append(pair(stat, f"{C_DIM}rows{C_RST} {C_ACC}"
+                              f"{self.run_rows + self.cur_rows:,}{C_RST}"))
+        out.append(bar_row(rf, eta_r, C_OK))
+        out.append(f"{C_DIM}╰{'─' * inner}╯{C_RST}")
+        return out
+
+    def _redraw(self):
+        buf = []
+        with self._lock:
+            rows = self._rows()
+            if self._lines:
+                buf.append(f"\033[{self._lines}A")
+            for line in rows:
+                buf.append(f"\033[2K{line}\n")
+            self._lines = len(rows)
+            sys.stdout.write(''.join(buf))
+            sys.stdout.flush()
+
+    def _heartbeat(self):
+        while not self._stop.wait(self._interval):
+            try:
+                self._redraw()
+            except Exception:
+                # A redraw must never be what kills a multi-hour import.
+                pass
+
+    def open(self):
+        global _emit
+        if not LIVE:
+            return
+        _emit = self.emit
+        sys.stdout.write('\033[?25l')
+        sys.stdout.flush()
+        self._thread = threading.Thread(target=self._heartbeat, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        global _emit
+        if not LIVE:
+            return
+        _emit = print
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        sys.stdout.write('\033[?25h')
+        sys.stdout.flush()
 
 
 class Progress:
@@ -480,7 +827,7 @@ def _upload_existing_csv(csv_path, table_name, reportSuffix):
 # BrokenProcessPool from taking the rest of the run down with it.
 @benchmark
 def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
-                             file_name=None, stats=None):
+                             file_name=None, stats=None, dash=None):
     """
     bz2 dump → ClickHouse in a single pass.
 
@@ -517,7 +864,9 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
         raise FileNotFoundError(bz2_path)
 
     file_size = os.path.getsize(bz2_path)
-    print(f"[{reportSuffix}] Decompressing {file_size / 1024**2:.1f} MB  →  {table_name}")
+    if dash is None:
+        print(f"[{reportSuffix}] Decompressing {file_size / 1024**2:.1f} MB  "
+              f"→  {table_name}")
 
     errors: list = []
     upload_q: queue.Queue = queue.Queue(maxsize=UPLOAD_THREADS * 2)
@@ -544,6 +893,9 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
         csv_bytes, n_rows, n_bad = fut.result()
         malformed += n_bad
         progress.update(n_rows)
+        if dash is not None:
+            dash.update(rows=n_rows, malformed=n_bad,
+                        parse_q=len(pending), upload_q=upload_q.qsize())
         if csv_bytes:
             upload_q.put(csv_bytes)
             if write_q is not None:
@@ -554,11 +906,19 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
                                  initializer=_init_parse_worker,
                                  initargs=zone_tables) as pool:
             buf = b''
+            decompressed = 0
             with ibz2.open(bz2_path, parallelization=DECOMP_THREADS) as fin:
                 while True:
                     block = fin.read(READ_CHUNK)
                     if not block:
                         break
+                    decompressed += len(block)
+                    if dash is not None:
+                        # tell_compressed() is a bit offset and drops back to 0
+                        # once the stream is exhausted, hence the clamp in
+                        # Dashboard.update().
+                        dash.update(compressed=fin.tell_compressed() // 8,
+                                    decompressed=decompressed)
                     buf += block
                     nl = buf.rfind(b'\n')
                     if nl < 0:
@@ -571,9 +931,13 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
                     while len(pending) >= PARSE_WORKERS * 2:
                         drain(pending.pop(0))
                         progress.tick()
+                    if dash is not None:
+                        dash.tick()
 
             for fut in pending:
                 drain(fut)
+                if dash is not None:
+                    dash.tick()
     finally:
         for _ in uploaders:
             upload_q.put(None)
@@ -588,9 +952,10 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
             stats['rows'] = progress.count
             stats['malformed'] = malformed
 
-    progress.finish()
+    if dash is None:
+        progress.finish()
     if malformed:
-        print(f"[{reportSuffix}] WARNING: skipped {malformed:,} malformed record(s)")
+        _emit(f"[{reportSuffix}] WARNING: skipped {malformed:,} malformed record(s)")
     if errors:
         raise errors[0]
     return progress.count, malformed
@@ -978,34 +1343,46 @@ def processReportFiles(zone_tables, skip_failed=False, dry_run=False, only=None)
               f"workers / {UPLOAD_THREADS} upload threads ===")
 
         ok = failed = 0
-        for f in todo:
-            table_name = spots_table_name(f['suffix'])
-            mark_started(mysqlConn, f, table_name)
-            started = time.monotonic()
-            stats: dict = {}
-            try:
-                rows, malformed = process_report_dump_file(
-                    f['suffix'], zone_tables, client, file_name=f['name'],
-                    stats=stats)
-                mark_finished(mysqlConn, f, rows, malformed,
-                              time.monotonic() - started)
-                ok += 1
-                print(f"[{f['suffix']}] done — {rows:,} rows -> {table_name}")
-            except KeyboardInterrupt:
-                got = stats.get('rows', 0)
-                mark_failed(mysqlConn, f, 'interrupted by user',
-                            time.monotonic() - started, rows=got)
-                print(f"\n[{f['suffix']}] INTERRUPTED after {got:,} row(s) — "
-                      f"marked failed in {TRACKING_TABLE}")
-                raise
-            except Exception as exc:
-                got = stats.get('rows', 0)
-                mark_failed(mysqlConn, f, exc, time.monotonic() - started,
-                            rows=got)
-                failed += 1
-                print(f"[{f['suffix']}] FAILED after {got:,} row(s): {exc}")
+        dash = Dashboard(todo)
+        dash.open()
+        try:
+            for i, f in enumerate(todo, 1):
+                table_name = spots_table_name(f['suffix'])
+                mark_started(mysqlConn, f, table_name)
+                dash.start_file(i, f)
+                started = time.monotonic()
+                stats: dict = {}
+                try:
+                    rows, malformed = process_report_dump_file(
+                        f['suffix'], zone_tables, client, file_name=f['name'],
+                        stats=stats, dash=dash)
+                    mark_finished(mysqlConn, f, rows, malformed,
+                                  time.monotonic() - started)
+                    ok += 1
+                    dash.end_file(f, True, rows)
+                    dash.emit(f"  {C_OK}✓{C_RST} {f['name']} — {rows:,} rows -> "
+                              f"{table_name} in {_hms(time.monotonic() - started)}")
+                except KeyboardInterrupt:
+                    got = stats.get('rows', 0)
+                    mark_failed(mysqlConn, f, 'interrupted by user',
+                                time.monotonic() - started, rows=got)
+                    dash.end_file(f, False, got)
+                    dash.emit(f"  {C_WARN}■{C_RST} {f['name']} INTERRUPTED after "
+                              f"{got:,} row(s) — marked failed in {TRACKING_TABLE}")
+                    raise
+                except Exception as exc:
+                    got = stats.get('rows', 0)
+                    mark_failed(mysqlConn, f, exc, time.monotonic() - started,
+                                rows=got)
+                    failed += 1
+                    dash.end_file(f, False, got)
+                    dash.emit(f"  {C_BAD}✗{C_RST} {f['name']} FAILED after "
+                              f"{got:,} row(s): {exc}")
+        finally:
+            dash.close()
 
-        print(f"\n=== {ok} imported, {failed} failed ===")
+        print(f"\n{C_HI}=== {ok} imported, {failed} failed, "
+              f"{dash.run_rows:,} rows in {_hms(dash.elapsed)} ==={C_RST}")
         if failed:
             print(f"Failed files stay in {TRACKING_TABLE} with status 'failed'; "
                   f"see the note above before retrying.")
