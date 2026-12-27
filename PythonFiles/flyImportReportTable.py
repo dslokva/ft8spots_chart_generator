@@ -467,13 +467,19 @@ class Progress:
     output from concurrent threads stays readable when lines interleave.
     """
 
-    def __init__(self, label: str, total: int = 0, interval: float = 2.0):
+    def __init__(self, label: str, total: int = 0, interval: float = 2.0,
+                 silent: bool = False):
         self.label     = label
         self.total     = total
         self.count     = 0
         self._start    = time.monotonic()
         self._last     = 0.0
         self._interval = interval
+        # Set when a Dashboard owns the screen. It already shows everything
+        # this would say, and a scrolling line printed into a block that
+        # redraws in place pushes the cursor down a row, so the next redraw
+        # falls one short and strands a copy of the top border on screen.
+        self.silent    = silent
 
     def update(self, n: int = 1):
         self.count += n
@@ -488,12 +494,17 @@ class Progress:
         return self.count / e if e > 0 else 0.0
 
     def tick(self, extra: str = '', force: bool = False):
+        if self.silent:
+            return
         now = time.monotonic()
         if not force and (now - self._last) < self._interval:
             return
         self._last = now
         self._print(extra)
 
+    # Output goes through _emit, not print, so that a Progress left printing
+    # while a block is live degrades to a message above it rather than
+    # corrupting it.
     def _print(self, extra: str = ''):
         rate = self._rate
         if self.total > 0:
@@ -501,19 +512,21 @@ class Progress:
             bw    = 28
             bar   = '█' * int(bw * pct) + '░' * (bw - int(bw * pct))
             eta_s = str(timedelta(seconds=int((self.total - self.count) / rate))) if rate > 0 else '?'
-            print(f"  {self.label}  [{bar}] {pct*100:5.1f}%  "
+            _emit(f"  {self.label}  [{bar}] {pct*100:5.1f}%  "
                   f"{self.count:,}/{self.total:,}  {rate:,.0f}/s  ETA {eta_s}{extra}")
         else:
             elapsed_s = str(timedelta(seconds=int(self._elapsed)))
-            print(f"  {self.label}  {self.count:,}  {rate:,.0f}/s  elapsed {elapsed_s}{extra}")
+            _emit(f"  {self.label}  {self.count:,}  {rate:,.0f}/s  elapsed {elapsed_s}{extra}")
 
     def finish(self, extra: str = ''):
+        if self.silent:
+            return
         elapsed_s = str(timedelta(seconds=int(self._elapsed)))
         rate      = self._rate
         if self.total > 0:
-            print(f"  {self.label}  done: {self.count:,}/{self.total:,} in {elapsed_s}  ({rate:,.0f}/s){extra}")
+            _emit(f"  {self.label}  done: {self.count:,}/{self.total:,} in {elapsed_s}  ({rate:,.0f}/s){extra}")
         else:
-            print(f"  {self.label}  done: {self.count:,} in {elapsed_s}  ({rate:,.0f}/s){extra}")
+            _emit(f"  {self.label}  done: {self.count:,} in {elapsed_s}  ({rate:,.0f}/s){extra}")
 
 
 # ---------------------------------------------------------------------------
@@ -740,7 +753,7 @@ def ensure_table_snr_column(table_name, clickhouseClient):
     if 'snr' not in existing:
         clickhouseClient.execute(
             f'ALTER TABLE {CH_DB}.`{table_name}` ADD COLUMN `snr` Int32 DEFAULT 0')
-        print(f"Added snr column to {table_name}")
+        _emit(f"Added snr column to {table_name}")
     if 'cnt' in existing:
         col_type = clickhouseClient.execute(
             f"SELECT type FROM system.columns WHERE database='{CH_DB}' "
@@ -749,7 +762,7 @@ def ensure_table_snr_column(table_name, clickhouseClient):
         if col_type and col_type[0][0] == 'UInt8':
             clickhouseClient.execute(
                 f'ALTER TABLE {CH_DB}.`{table_name}` MODIFY COLUMN `cnt` UInt32')
-            print(f"Upgraded cnt UInt8→UInt32 in {table_name}")
+            _emit(f"Upgraded cnt UInt8→UInt32 in {table_name}")
 
 
 def create_spots_table(table_name, clickhouseClient):
@@ -808,9 +821,9 @@ def _csv_writer_worker(write_q: queue.Queue, path: str, errors: list):
 
 def _upload_existing_csv(csv_path, table_name, reportSuffix):
     """Re-upload a CSV checkpoint produced by an earlier run. Returns row count."""
-    print(f"[{reportSuffix}] CSV checkpoint found, uploading directly.")
+    _emit(f"[{reportSuffix}] CSV checkpoint found, uploading directly.")
     total_rows = count_csv_rows(csv_path)
-    print(f"[{reportSuffix}] Uploading {total_rows:,} rows → ClickHouse")
+    _emit(f"[{reportSuffix}] Uploading {total_rows:,} rows → ClickHouse")
     progress = Progress(f"[{reportSuffix}] →CH", total=total_rows)
 
     ch  = ClickHouseHTTP()
@@ -903,7 +916,7 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
                                    args=(write_q, csv_path, errors), daemon=True)
         writer.start()
 
-    progress  = Progress(f"[{reportSuffix}] rows")
+    progress  = Progress(f"[{reportSuffix}] rows", silent=dash is not None)
     malformed = 0
     pending: list = []
 
@@ -971,8 +984,7 @@ def process_report_dump_file(reportSuffix, zone_tables, clickhouseClient,
             stats['rows'] = progress.count
             stats['malformed'] = malformed
 
-    if dash is None:
-        progress.finish()
+    progress.finish()
     if malformed:
         _emit(f"[{reportSuffix}] WARNING: skipped {malformed:,} malformed record(s)")
     if errors:
