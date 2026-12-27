@@ -6,3 +6,4 @@ ExampleFiles/report-2023-01-01.sql.bz2
 ExampleFiles/*
 __pycache__/
 *.pyc
+*~
