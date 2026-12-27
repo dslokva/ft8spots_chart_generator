@@ -31,8 +31,9 @@ matched by uid and overwritten.
 The three scripts underneath, if you want one on its own:
 
 ```
-py grafana/build_rollups.py                    # all stages, ~6 min
+py grafana/build_rollups.py                    # all stages, ~21 min
 py grafana/build_rollups.py --only derived     # space weather only, ~1 min
+py grafana/build_rollups.py --chunk-days 2     # smaller aggregation passes
 py grafana/build_rollups.py --check            # row counts
 py grafana/build_rollups.py --dump-sql x.sql   # print the SQL, run nothing
 
@@ -49,6 +50,39 @@ appear until `build_dashboards.py` runs again. New *space weather* needs only
 `wx`: `space_wx_ext` is a table and goes stale, but the three join views on top
 of it are live and no dashboard JSON changes.
 
+**The four scanning stages aggregate a window at a time, not the whole range.**
+`hourly`, `sun`, `tx` and `dx` each run one `INSERT … SELECT` per `--chunk-days`
+window (default 4) instead of one pass over everything. What costs memory in
+those stages is the result a pass holds, not the 3.5 G rows it reads: the two
+tDigest state columns run about 5 KB per group, and all four key on `d`, so the
+group count — and with it the peak — grows with the days in the window. `hourly`
+shows it most clearly: 111 k groups and 572 MiB for one day, 446 k and 2.2 GiB
+for four, i.e. linear. One pass over a 95-day range therefore wants ~50 GiB and
+dies with `MEMORY_LIMIT_EXCEEDED`, and the limit it dies against is not the
+27 GiB of `max_server_memory_usage` but whatever `memory_worker_dynamic_hard_limit`
+has shrunk that to under load — 12.67 GiB when this was first hit. Peak memory is
+now a function of `--chunk-days` alone, so it does not grow as months are added.
+Worst window per stage over 95 days at the default 4: `dx` 3.8 GiB (the heaviest
+of the four — no digests, but 6 M rows written per window), `hourly` 2.5 GiB,
+`sun` 1.0 GiB, `tx` 0.3 GiB. A window denser than that spills to disk rather than
+dying, via `CHUNK_SETTINGS`.
+
+Two details worth keeping if this is ever touched. Windows are cut on
+`toDate(toDateTime(utc))` — the same expression the stages group `d` by, not raw
+UTC midnight, because the server is on `Asia/Qyzylorda` and `d` is a *local*
+date; a window cut anywhere else would hand two passes a share of the same key
+and leave two partial rows behind. And the windows read the `default.spots` view
+rather than the monthly tables directly, because the dumps are cut on UTC
+midnight = 05:00 local, so a local day straddles the seam between two monthly
+tables and the view's own claim cut is what resolves it. `utc` leads the source
+`PRIMARY KEY` and its partition expression, so a date window prunes to whole day
+partitions. Aggregating in order (`optimize_aggregation_in_order`) does *not*
+help and measures worse — the memory is the result set, which no amount of
+streaming avoids. The exact columns come out bit-identical to a single pass;
+the two tDigest quantile columns shift a little, but no more than two identical
+single-pass runs already shift against each other, parallel weighted tDigest
+never having been reproducible.
+
 **A new month needs no edit anywhere.** `build_rollups.py` discovers the
 `spots_sum_grid_ll_YYYY_MM` tables from `system.tables`, works out which days
 each one owns (consecutive dumps overlap by a few days, because a dump named
@@ -64,16 +98,16 @@ range.
 | object | grain | rows | purpose |
 |---|---|---|---|
 | `default.spots` (view) | — | — | de-overlapped union of the monthly tables, plus `dist_m` |
-| `default.spots_hourly` | (d, hour, band, zone1, zone2) | 3.9 M | the original workhorse; powers the four band/path boards |
-| `default.spots_sun` | (d, hour, band, tx_sun, rx_sun, path_lat, xeq) | 467 k | **new** — day/night/grey-line and path latitude |
-| `default.spots_tx` | (band, d, TX grid) | 2.8 M | bubble map |
-| `default.spots_dx` | (band, d, hour, grid pair) > 12000 km | 58 M | long-haul map and longest-path tables |
-| `default.spots_day_hour` | (d, hour, band) | 10 k | **new** — the small workhorse behind everything below |
-| `default.spots_days` | d | 35 | **new** — hours covered per day and the `complete` flag |
-| `default.spots_daily` | (d, band) | 443 | **new** — one row per band per day, already in km and dB |
-| `default.spots_monthly` | (month, band) | 26 | **new** — month comparison, normalised per whole day |
-| `default.muf_hourly` | (d, hour) | 793 | **new** — where in the spectrum the DX sits |
-| `default.muf_zone_hourly` | (d, hour, TX zone) | 39 k | **new** — the same, per ITU zone |
+| `default.spots_hourly` | (d, hour, band, zone1, zone2) | 11.1 M | the original workhorse; powers the four band/path boards |
+| `default.spots_sun` | (d, hour, band, tx_sun, rx_sun, path_lat, xeq) | 1.3 M | **new** — day/night/grey-line and path latitude |
+| `default.spots_tx` | (band, d, TX grid) | 8.3 M | bubble map |
+| `default.spots_dx` | (band, d, hour, grid pair) > 12000 km | 152 M | long-haul map and longest-path tables |
+| `default.spots_day_hour` | (d, hour, band) | 28.5 k | **new** — the small workhorse behind everything below |
+| `default.spots_days` | d | 95 | **new** — hours covered per day and the `complete` flag |
+| `default.spots_daily` | (d, band) | 1 235 | **new** — one row per band per day, already in km and dB |
+| `default.spots_monthly` | (month, band) | 52 | **new** — month comparison, normalised per whole day |
+| `default.muf_hourly` | (d, hour) | 2 256 | **new** — where in the spectrum the DX sits |
+| `default.muf_zone_hourly` | (d, hour, TX zone) | 113 k | **new** — the same, per ITU zone |
 
 Distance and SNR quantiles are `quantilesTDigestWeighted` state columns (weight
 = spot count); query them with `…Merge` / `…MergeIf`, or use the plain
@@ -87,9 +121,9 @@ to local time.
 |---|---|---|---|
 | `default.space_wx_ext` | day, 1994→ | 12 k | **new** — `space_wx_daily` plus 81-day means, previous-day lags, `ap_27`, Bartels rotation, flux/storm classes |
 | `default.space_wx_acf` | lag 1-60 d | 60 | **new** — autocorrelation of Ap and F10.7 against lag |
-| `default.spots_wx` (view) | (d, band) | 443 | **new** — `spots_daily` ⨝ `space_wx_ext` |
-| `default.spots_wx_hourly` (view) | (d, hour, band) | 10 k | **new** — + the planetary K of the matching 3-hour slot |
-| `default.muf_wx` (view) | (d, hour) | 793 | **new** — the spectrum index against the conditions of the hour |
+| `default.spots_wx` (view) | (d, band) | 1 235 | **new** — `spots_daily` ⨝ `space_wx_ext` |
+| `default.spots_wx_hourly` (view) | (d, hour, band) | 28.5 k | **new** — + the planetary K of the matching 3-hour slot |
+| `default.muf_wx` (view) | (d, hour) | 2 256 | **new** — the spectrum index against the conditions of the hour |
 
 The base tables come from `../PythonFiles/Geo-Mag-Data/KAextractor.py`; see
 [its README](../PythonFiles/Geo-Mag-Data/README.md) for the schema and the HF

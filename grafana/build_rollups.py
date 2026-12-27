@@ -7,24 +7,34 @@ so a new spots_sum_grid_ll_YYYY_MM needs no edit here.
 
     venv\\Scripts\\python.exe grafana/build_rollups.py        # everything
     py grafana/build_rollups.py --only sun,derived           # some stages
+    py grafana/build_rollups.py --chunk-days 2               # smaller passes
     py grafana/build_rollups.py --dump-sql out.sql           # print, run nothing
     py grafana/build_rollups.py --check                      # row counts only
 
 Stages, in order:
 
   view     default.spots           - de-overlapped union of the monthly tables
-  hourly   default.spots_hourly    - (d, hour, band, zone1, zone2)         [full scan]
-  sun      default.spots_sun       - (d, hour, band, sun state, path lat)  [full scan]
-  tx       default.spots_tx        - (band, d, TX grid)                    [full scan]
-  dx       default.spots_dx        - (band, d, hour, grid pair) > 12000 km [full scan]
+  hourly   default.spots_hourly    - (d, hour, band, zone1, zone2)         [scan]
+  sun      default.spots_sun       - (d, hour, band, sun state, path lat)  [scan]
+  tx       default.spots_tx        - (band, d, TX grid)                    [scan]
+  dx       default.spots_dx        - (band, d, hour, grid pair) > 12000 km [scan]
   derived  everything small, read from spots_hourly rather than the source:
            spots_day_hour, spots_days, spots_daily, spots_monthly, muf_hourly,
            muf_zone_hourly, space_wx_ext, space_wx_acf, and the three
            space-weather join VIEWs (spots_wx, spots_wx_hourly, muf_wx).
 
-The four full scans dominate the runtime (~1-2 min each over 1.2 G source rows);
-`derived` finishes in about a minute because it reads the 4 M-row hourly rollup
-rather than the source.
+The four scanning stages dominate the runtime; `derived` finishes in about a
+minute because it reads the hourly rollup rather than the source.
+
+Each of those four runs as one aggregation pass per --chunk-days window rather
+than a single pass over the whole range, because a single pass no longer fits in
+memory. The peak is the result a pass holds, not the rows it reads: the tDigest
+state columns cost about 5 KB per group and every one of these rollups keys on
+`d`, so the group count grows with the days in the window - 572 MiB for one day
+of the hourly stage, 2.2 GiB for four, ~50 GiB for the 95-day range that killed
+it. See CHUNK_DAYS for the measured peaks. Windows are whole days, cut on the
+same toDate() expression the stages group `d` by, so every key lands in exactly
+one pass and the result is row-for-row what one full-range pass produced.
 
 Anything that aggregates is a TABLE, not a view: ClickHouse inlines views, so
 `sum(spots)` over a view whose `spots` is itself a `sum(spots)` fails with
@@ -38,10 +48,12 @@ after importing new space-weather days. Panels showing current conditions read
 """
 import argparse
 import base64
+import json
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import date, timedelta
 
 CH_URL = "http://localhost:8123/"
 CH_USER, CH_PWD = "default", "1q2w3e$R"
@@ -68,15 +80,49 @@ QUANTILES = "0.5, 0.9"
 AGG_Q = f"AggregateFunction(quantilesTDigestWeighted({QUANTILES}), Float64, UInt32)"
 AGG_ZONE = "AggregateFunction(uniqExact, Int16)"
 
+# Days of source per aggregation pass for the four scanning stages.
+#
+# What costs memory in those stages is the result a pass holds, not the rows it
+# reads, and every one of them keys on `d` - so the group count, and with it the
+# peak, grows with the days in the window. The hourly stage shows it most
+# clearly, its two tDigest state columns running ~5 KB per group: 111 k groups
+# and 572 MiB for one day, 446 k and 2.2 GiB for four, i.e. linear. One pass
+# over the 95-day range therefore wants ~50 GiB and dies with
+# MEMORY_LIMIT_EXCEEDED - and the limit it dies against is not the 27 GiB of
+# max_server_memory_usage but whatever memory_worker_dynamic_hard_limit has
+# shrunk that to under load, 12.67 GiB when this was first hit.
+#
+# Measured peaks at four days over 95 days, worst window per stage: dx 3.8 GiB
+# (the worst of the four - no digests, but 6 M rows written per window), hourly
+# 2.5 GiB, sun 1.0 GiB, tx 0.3 GiB. Raise it for fewer, longer passes; lower it
+# on a tighter box. Peak is a function of this alone, not of the range, so it
+# does not creep back up as months are imported.
+CHUNK_DAYS = 4
+
+# If a window still comes out denser than that, spill to disk rather than die.
+# Set above the 3.8 GiB dx peak so an ordinary pass stays in memory, and well
+# under the shrunk limit so there is headroom to spill in. ClickHouse's own
+# max_bytes_ratio_before_external_group_by is no help here: it is a ratio of a
+# limit that shrinks as the box gets busy, so the shrinking limit can overtake
+# the threshold before it ever triggers. A fixed byte count cannot be overtaken.
+CHUNK_SETTINGS = "SETTINGS max_bytes_before_external_group_by = 6000000000"
+
 
 # ------------------------------------------------------------------ plumbing --
-def ch(sql, timeout=1800):
+def ch(sql, timeout=1800, summary=False):
     req = urllib.request.Request(CH_URL, data=sql.encode(), method="POST")
     req.add_header("Authorization", "Basic " +
                    base64.b64encode(f"{CH_USER}:{CH_PWD}".encode()).decode())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read().decode()
+            body = r.read().decode()
+            if summary:
+                # X-ClickHouse-Summary carries written_rows and the peak the
+                # query actually reached - what --chunk-days is tuned against,
+                # and free, where asking system.query_log costs a FLUSH LOGS.
+                head = r.headers.get("X-ClickHouse-Summary") or "{}"
+                return body, json.loads(head)
+            return body
     except urllib.error.HTTPError as e:
         # ClickHouse puts the useful part (the exception text) in the body, and
         # urllib hides it behind a bare "400 Bad Request" otherwise.
@@ -129,6 +175,34 @@ def run_script(sql, label):
     print(f"  {label}: {time.monotonic() - t0:.1f}s", flush=True)
 
 
+def size(n):
+    n = int(n)
+    return f"{n / 1024 ** 3:.1f} GiB" if n >= 1024 ** 3 else f"{n / 1024 ** 2:.0f} MiB"
+
+
+def run_chunked(ddl, insert, wins, label):
+    """Build one scanning rollup: the table once, then a pass per window.
+
+    Each pass reports the rows it wrote and the peak it reached, so a range that
+    has outgrown --chunk-days shows up as a climbing peak rather than as a dead
+    query an hour in.
+    """
+    t0 = time.monotonic()
+    for s in split_statements(ddl):
+        print(f"    {' '.join(s.split())[:68]}", flush=True)
+        ch(s)
+    rows = 0
+    for i, (a, b) in enumerate(wins, 1):
+        t1 = time.monotonic()
+        _, info = ch(insert(window_where(a, b)), summary=True)
+        rows += int(info.get("written_rows", 0))
+        print(f"    [{i:>2}/{len(wins)}] {a} .. {b}  "
+              f"{int(info.get('written_rows', 0)):>10,} rows  "
+              f"{size(info.get('memory_usage', 0)):>8} peak  "
+              f"{time.monotonic() - t1:5.1f}s", flush=True)
+    print(f"  {label}: {time.monotonic() - t0:.1f}s, {rows:,} rows", flush=True)
+
+
 # ----------------------------------------------------------- source discovery --
 def monthly_tables():
     """The spots_sum_grid_ll_* tables with the UTC range each one actually holds."""
@@ -157,6 +231,49 @@ def claim_ranges(tables):
         t["to"] = t["hi"] + 1                 # utc is second-resolution Int32
         cursor = t["to"]
     return [t for t in tables if t["from"] < t["to"]]
+
+
+# -------------------------------------------------------------- chunk windows --
+def claimed_dates(claims):
+    """First and last `d` the rollups will cover, as *ClickHouse* reckons days.
+
+    Worth asking rather than computing: `d` is toDate(toDateTime(utc)) and the
+    server is not on UTC (Asia/Qyzylorda here), so the day a given second falls
+    in is the server's call. The dumps happen to be cut on UTC midnight, which
+    lands at 05:00 local - a local day therefore straddles the seam between two
+    monthly tables, which is exactly why the windows below read the `spots` view
+    and let its own claim cut sort that out.
+    """
+    lo, hi = claims[0]["from"], claims[-1]["to"] - 1
+    a, b = tsv(f"SELECT toDate(toDateTime({lo})), toDate(toDateTime({hi})) FORMAT TSV")[0]
+    return date.fromisoformat(a), date.fromisoformat(b)
+
+
+def windows(first, last, chunk_days):
+    """[start, end) date pairs covering first..last inclusive.
+
+    Whole days, because every chunked rollup groups by `d`: a window cut
+    mid-day would give two passes a share of the same key and leave two partial
+    rows behind it, which `derived` would then read as two zone pairs where
+    there is one. A day is the finest key any of them uses, so whole-day windows
+    hand each key to exactly one pass and the result is row-for-row what the
+    single full-range pass produced.
+    """
+    out, a, end = [], first, last + timedelta(days=1)
+    while a < end:
+        b = min(a + timedelta(days=chunk_days), end)
+        out.append((a.isoformat(), b.isoformat()))
+        a = b
+    return out
+
+
+def window_where(a, b):
+    """The window predicate, written with the same expression the stages group
+    `d` by, so the cut and the key cannot drift apart. `utc` leads the source
+    PRIMARY KEY and its partition expression, so this prunes to whole day
+    partitions - a one-day window reads one day, in ~35 ms of planning."""
+    return (f"  AND toDate(toDateTime(utc)) >= toDate('{a}')\n"
+            f"  AND toDate(toDateTime(utc)) <  toDate('{b}')")
 
 
 # -------------------------------------------------------------- sun geometry --
@@ -208,7 +325,7 @@ def sql_view(claims):
 
 
 # -------------------------------------------------------------- stage: hourly --
-def sql_hourly():
+def sql_hourly_ddl():
     return f"""
 DROP TABLE IF EXISTS {DB}.spots_hourly;
 
@@ -233,8 +350,12 @@ CREATE TABLE {DB}.spots_hourly
     snr_q         {AGG_Q}
 )
 ENGINE = MergeTree
-ORDER BY (band, zone1, zone2, d, hour);
+ORDER BY (band, zone1, zone2, d, hour)
+"""
 
+
+def sql_hourly_insert(window):
+    return f"""
 INSERT INTO {DB}.spots_hourly
 SELECT toDate(toDateTime(utc))  AS d,
        toHour(toDateTime(utc))  AS hour,
@@ -253,12 +374,14 @@ SELECT toDate(toDateTime(utc))  AS d,
        quantilesTDigestWeightedState({QUANTILES})(snr / cnt, toUInt32(cnt))
 FROM {DB}.spots
 WHERE band IN {BAND_IN}
+{window}
 GROUP BY d, hour, band, zone1, zone2
+{CHUNK_SETTINGS}
 """
 
 
 # ----------------------------------------------------------------- stage: sun --
-def sql_sun():
+def sql_sun_ddl():
     """Spots keyed by how lit each end of the path is and how far north or south
     the path reaches - the axis none of the original rollups had. It is what
     turns "20 m is busy at 14:00" into "20 m is a day-day band", and the only
@@ -288,8 +411,12 @@ CREATE TABLE {DB}.spots_sun
     snr_q         {AGG_Q}
 )
 ENGINE = MergeTree
-ORDER BY (band, tx_sun, rx_sun, d, hour);
+ORDER BY (band, tx_sun, rx_sun, d, hour)
+"""
 
+
+def sql_sun_insert(window):
+    return f"""
 INSERT INTO {DB}.spots_sun
 WITH {sun_cte().strip()}
 SELECT toDate(t) AS d,
@@ -313,12 +440,14 @@ SELECT toDate(t) AS d,
        quantilesTDigestWeightedState({QUANTILES})(snr / cnt, toUInt32(cnt))
 FROM {DB}.spots
 WHERE band IN {BAND_IN}
+{window}
 GROUP BY d, hour, band, tx_sun, rx_sun, path_lat, xeq
+{CHUNK_SETTINGS}
 """
 
 
 # ------------------------------------------------------------------ stage: tx --
-def sql_tx():
+def sql_tx_ddl():
     return f"""
 DROP TABLE IF EXISTS {DB}.spots_tx;
 
@@ -334,8 +463,12 @@ CREATE TABLE {DB}.spots_tx
     dist_max      Float64
 )
 ENGINE = MergeTree
-ORDER BY (band, grid1, d);
+ORDER BY (band, grid1, d)
+"""
 
+
+def sql_tx_insert(window):
+    return f"""
 INSERT INTO {DB}.spots_tx
 SELECT band, toDate(toDateTime(utc)) AS d, grid1, lat1, lon1,
        sum(cnt)          AS spots,
@@ -343,12 +476,14 @@ SELECT band, toDate(toDateTime(utc)) AS d, grid1, lat1, lon1,
        max(dist_m)       AS dist_max
 FROM {DB}.spots
 WHERE band IN {BAND_IN}
+{window}
 GROUP BY band, d, grid1, lat1, lon1
+{CHUNK_SETTINGS}
 """
 
 
 # ------------------------------------------------------------------ stage: dx --
-def sql_dx():
+def sql_dx_ddl():
     return f"""
 DROP TABLE IF EXISTS {DB}.spots_dx;
 
@@ -370,8 +505,12 @@ CREATE TABLE {DB}.spots_dx
     snr_sum Int64
 )
 ENGINE = MergeTree
-ORDER BY (band, dist_km, d);
+ORDER BY (band, dist_km, d)
+"""
 
+
+def sql_dx_insert(window):
+    return f"""
 INSERT INTO {DB}.spots_dx
 SELECT band, toDate(toDateTime(utc)) AS d, toHour(toDateTime(utc)) AS hour,
        grid1, grid2, lat1, lon1, lat2, lon2, zone1, zone2,
@@ -381,7 +520,9 @@ SELECT band, toDate(toDateTime(utc)) AS d, toHour(toDateTime(utc)) AS hour,
 FROM {DB}.spots
 WHERE band IN {BAND_IN}
   AND dist_m > 12000000
+{window}
 GROUP BY band, d, hour, grid1, grid2, lat1, lon1, lat2, lon2, zone1, zone2, dist_km
+{CHUNK_SETTINGS}
 """
 
 
@@ -845,6 +986,13 @@ def report():
 
 STAGES = ["view", "hourly", "sun", "tx", "dx", "derived"]
 
+# The stages that scan the source, and so run one pass per window instead of one
+# pass over everything. Each is (table DDL, INSERT taking a window predicate).
+CHUNKED = {"hourly": (sql_hourly_ddl, sql_hourly_insert),
+           "sun":    (sql_sun_ddl,    sql_sun_insert),
+           "tx":     (sql_tx_ddl,     sql_tx_insert),
+           "dx":     (sql_dx_ddl,     sql_dx_insert)}
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -853,7 +1001,13 @@ def main():
     ap.add_argument("--dump-sql", metavar="FILE",
                     help="write the generated SQL there and exit without running it")
     ap.add_argument("--check", action="store_true", help="print rollup row counts and exit")
+    ap.add_argument("--chunk-days", type=int, default=CHUNK_DAYS, metavar="N",
+                    help=f"days of source per aggregation pass for the scanning "
+                         f"stages (default {CHUNK_DAYS}); lower it if a pass still "
+                         f"hits the memory limit, raise it for fewer, longer passes")
     args = ap.parse_args()
+    if args.chunk_days < 1:
+        sys.exit("--chunk-days must be at least 1")
 
     if args.check:
         report()
@@ -872,20 +1026,34 @@ def main():
     if bad:
         sys.exit(f"unknown stage(s): {', '.join(bad)}")
 
-    builders = {"view": lambda: sql_view(claims), "hourly": sql_hourly, "sun": sql_sun,
-                "tx": sql_tx, "dx": sql_dx, "derived": sql_derived}
+    builders = {"view": lambda: sql_view(claims), "derived": sql_derived}
+
+    first, last = claimed_dates(claims)
+    wins = windows(first, last, args.chunk_days)
+    print(f"windows: {first} .. {last}, {len(wins)} x {args.chunk_days} day(s)")
 
     if args.dump_sql:
         with open(args.dump_sql, "w", encoding="utf-8") as fh:
             for s in want:
-                fh.write(f"\n-- ===== stage: {s} "
-                         f"{'=' * (60 - len(s))}\n{builders[s]().strip()};\n")
+                fh.write(f"\n-- ===== stage: {s} {'=' * (60 - len(s))}\n")
+                if s in CHUNKED:
+                    ddl, insert = CHUNKED[s]
+                    fh.write(f"{ddl().strip()};\n")
+                    for a, b in wins:
+                        fh.write(f"\n-- window {a} .. {b}\n"
+                                 f"{insert(window_where(a, b)).strip()};\n")
+                else:
+                    fh.write(f"{builders[s]().strip()};\n")
         print(f"wrote {args.dump_sql}")
         return
 
     for s in want:
         print(f"\n== {s} ==", flush=True)
-        run_script(builders[s](), s)
+        if s in CHUNKED:
+            ddl, insert = CHUNKED[s]
+            run_chunked(ddl(), insert, wins, s)
+        else:
+            run_script(builders[s](), s)
 
     print("\n== row counts ==")
     report()
